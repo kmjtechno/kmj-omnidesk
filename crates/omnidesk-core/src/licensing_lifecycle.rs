@@ -1186,6 +1186,126 @@ mod tests {
     }
 
     #[test]
+    fn activation_envelope_expiry_must_match_signed_entitlement() {
+        let mut manager = make_test_manager();
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            "55555555-5555-4555-8555-555555555555",
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            1,
+            1_000_000,
+            1_000_000,
+            1_003_600,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let response = serde_json::to_vec(&ActivationResponse {
+            activation_id: "55555555-5555-4555-8555-555555555555".to_owned(),
+            signed_entitlement: token,
+            lease_expires_at: 1_003_599,
+            server_time: 1_000_000,
+            key_set_version: "keys-v1".to_owned(),
+        })
+        .unwrap();
+
+        assert_eq!(
+            manager
+                .process_activation_response(&response, 1_000_050)
+                .unwrap_err(),
+            LicensingClientError::InvalidResponseFormat(
+                "lease expiry disagrees with signed entitlement"
+            )
+        );
+        assert!(manager.active_lease().is_none());
+    }
+
+    #[test]
+    fn renewal_envelope_expiry_mismatch_does_not_advance_cached_sequence() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            2,
+            1_001_800,
+            1_001_800,
+            1_007_200,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let response = serde_json::to_vec(&RenewLeaseResponse {
+            signed_entitlement: token,
+            lease_expires_at: 1_007_199,
+            next_renewal_at: 1_004_500,
+            server_time: 1_001_800,
+        })
+        .unwrap();
+
+        assert_eq!(
+            manager
+                .process_renewal_response(&response, 1_001_850)
+                .unwrap_err(),
+            LicensingClientError::InvalidResponseFormat(
+                "lease expiry disagrees with signed entitlement"
+            )
+        );
+        assert_eq!(manager.active_lease().unwrap().last_accepted_sequence, 1);
+        assert_eq!(
+            manager.evaluate_state(1_001_850).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_850, 0).is_err());
+    }
+
+    #[test]
+    fn renewal_stale_server_timestamp_restricts_previous_cached_access() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            2,
+            1_001_800,
+            1_001_800,
+            1_007_200,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let response = serde_json::to_vec(&RenewLeaseResponse {
+            signed_entitlement: token,
+            lease_expires_at: 1_007_200,
+            next_renewal_at: 1_004_500,
+            server_time: 999_999,
+        })
+        .unwrap();
+        assert_eq!(
+            manager
+                .process_renewal_response(&response, 1_001_850)
+                .unwrap_err(),
+            LicensingClientError::ClockRollback {
+                now: 999_999,
+                last_trusted_server_time: 1_000_000,
+            }
+        );
+        assert_eq!(manager.active_lease().unwrap().last_accepted_sequence, 1);
+        assert_eq!(
+            manager.active_lease().unwrap().last_trusted_server_time,
+            1_000_000
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_850).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_850, 0).is_err());
+    }
+
+    #[test]
     fn replay_or_stale_sequence_in_renewal_is_rejected() {
         let mut mgr = make_test_manager();
         let server_signer = test_server_signer();
