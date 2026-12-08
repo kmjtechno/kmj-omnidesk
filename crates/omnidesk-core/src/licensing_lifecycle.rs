@@ -669,8 +669,7 @@ impl LicensingManager {
         // Reject untrusted renewal scheduling fields before interpreting them
         // as part of the signature-verification lifecycle state. The envelope
         // lease expiry is checked against Ed25519 claims below.
-        if resp.next_renewal_at <= resp.server_time
-            || resp.next_renewal_at >= resp.lease_expires_at
+        if resp.next_renewal_at <= resp.server_time || resp.next_renewal_at >= resp.lease_expires_at
         {
             current_lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::InvalidResponseFormat(
