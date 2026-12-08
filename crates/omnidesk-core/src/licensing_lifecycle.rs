@@ -266,9 +266,7 @@ impl CachedLease {
             (Some(LicenseState::Grace), LicenseState::Active | LicenseState::RenewalDue) => {
                 Ok(LicenseState::Grace)
             }
-            (Some(LicenseState::RenewalDue), LicenseState::Active) => {
-                Ok(LicenseState::RenewalDue)
-            }
+            (Some(LicenseState::RenewalDue), LicenseState::Active) => Ok(LicenseState::RenewalDue),
             _ => Ok(local_state),
         }
     }
@@ -1537,7 +1535,10 @@ mod tests {
                 .unwrap(),
             LicenseState::Grace
         );
-        assert_eq!(manager.evaluate_state(1_001_050).unwrap(), LicenseState::Grace);
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Grace
+        );
         assert_eq!(
             manager.evaluate_state(1_086_401).unwrap(),
             LicenseState::Restricted
