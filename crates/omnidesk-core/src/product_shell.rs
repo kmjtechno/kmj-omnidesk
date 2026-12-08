@@ -593,7 +593,7 @@ impl ProductShell {
     }
 
     /// Reveal is a conscious local UI choice, never a permission grant.
-    pub fn toggle_remote_password_reveal(&mut self) {
+    pub const fn toggle_remote_password_reveal(&mut self) {
         if !self.remote_password_input.is_empty() {
             self.remote_password_revealed = !self.remote_password_revealed;
         }

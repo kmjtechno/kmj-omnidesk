@@ -177,7 +177,7 @@ impl RelayUsageMetrics {
     #[must_use]
     pub const fn relay_session_minutes(&self) -> u64 {
         let minutes = self.relay_session_seconds / 60;
-        if self.relay_session_seconds % 60 == 0 {
+        if self.relay_session_seconds.is_multiple_of(60) {
             minutes
         } else {
             minutes.saturating_add(1)
