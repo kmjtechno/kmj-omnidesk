@@ -685,17 +685,13 @@ impl LicensingManager {
             });
         }
 
-        let resp: ActivationStatusResponse = match serde_json::from_slice(response_bytes) {
-            Ok(response) => response,
-            Err(_) => {
+        let resp: ActivationStatusResponse =
+            serde_json::from_slice(response_bytes).map_err(|_| {
                 if let Some(lease) = self.active_lease.as_mut() {
                     lease.server_state_floor = Some(LicenseState::Restricted);
                 }
-                return Err(LicensingClientError::InvalidResponseFormat(
-                    "malformed ActivationStatusResponse",
-                ));
-            }
-        };
+                LicensingClientError::InvalidResponseFormat("malformed ActivationStatusResponse")
+            })?;
 
         let lease = self
             .active_lease
