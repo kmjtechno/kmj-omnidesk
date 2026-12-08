@@ -439,6 +439,15 @@ impl LicensingManager {
             .map_or(0, |lease| lease.last_trusted_server_time);
         let verified_time = trusted_time.max(previous_time).max(lease_time);
         let verifier = verifier_from_main_platform_keys(response_bytes, verified_time)?;
+        if let (Some(previous), Some(lease)) =
+            (self.verifier.as_ref(), self.active_lease.as_mut())
+        {
+            // A revoked/removed/rotated signing key must not leave the old
+            // cached lease authorized after an explicit key-set refresh.
+            if !verifier.retains_original_key(previous, &lease.verified_entitlement.payload.kid) {
+                lease.known_revocation = RevocationState::SigningKeyRevoked;
+            }
+        }
         self.verifier = Some(verifier);
         Ok(())
     }
@@ -2020,6 +2029,61 @@ mod tests {
                 LicenseError::InvalidSignature | LicenseError::MalformedPayload
             )
         ));
+    }
+
+    #[test]
+    fn removing_signing_key_in_refresh_revokes_cached_lease() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        assert_eq!(manager.evaluate_state(1_000_100).unwrap(), LicenseState::Active);
+        let refreshed = String::from_utf8(test_keys_discovery_json())
+            .unwrap()
+            .replace(TEST_KID, "replacement-signing-key");
+        manager
+            .update_verification_keys(refreshed.as_bytes(), 1_001_000)
+            .expect("valid refreshed discovery set");
+        assert_eq!(
+            manager.evaluate_state(1_001_050),
+            Err(LicensingClientError::Revoked {
+                reason: Some("SigningKeyRevoked".to_owned()),
+            })
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+
+        let active = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_100
+        });
+        assert!(matches!(
+            manager.process_status_response(active.to_string().as_bytes(), 1_001_100),
+            Err(LicensingClientError::Revoked { .. })
+        ));
+    }
+
+    #[test]
+    fn changing_public_key_under_same_kid_revokes_cached_lease() {
+        let (mut manager, _) = activated_manager_for_platform_status();
+        let original = STANDARD.encode(test_server_signer().verifying_key().to_bytes());
+        let other = STANDARD.encode(
+            SigningKey::from_bytes(&[99_u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let refreshed = String::from_utf8(test_keys_discovery_json())
+            .unwrap()
+            .replace(&original, &other);
+        manager
+            .update_verification_keys(refreshed.as_bytes(), 1_001_000)
+            .expect("well-formed rotated public key");
+        assert_eq!(
+            manager.evaluate_state(1_001_050),
+            Err(LicensingClientError::Revoked {
+                reason: Some("SigningKeyRevoked".to_owned()),
+            })
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
     }
 
     #[test]
