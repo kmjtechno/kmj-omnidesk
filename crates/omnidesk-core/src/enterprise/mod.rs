@@ -136,7 +136,7 @@ impl TenantId {
     }
 
     #[must_use]
-    pub fn byte_len(&self) -> usize {
+    pub const fn byte_len(&self) -> usize {
         self.0.len()
     }
 }
@@ -205,7 +205,7 @@ impl PrincipalId {
     }
 
     #[must_use]
-    pub fn byte_len(&self) -> usize {
+    pub const fn byte_len(&self) -> usize {
         self.0.len()
     }
 }
