@@ -1686,7 +1686,9 @@ mod tests {
         let (mut manager, _) = activated_manager_for_platform_status();
         let error = br#"{"error":"FORBIDDEN"}"#;
         assert_eq!(
-            manager.process_status_response(error, 1_001_000).unwrap_err(),
+            manager
+                .process_status_response(error, 1_001_000)
+                .unwrap_err(),
             LicensingClientError::ServerRejected {
                 error: "FORBIDDEN".to_owned(),
                 request_id: String::new(),
