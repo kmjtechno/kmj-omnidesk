@@ -485,10 +485,12 @@ impl LicensingManager {
     ) -> Result<LicenseState, LicensingClientError> {
         let verifier = self
             .verifier
-            .as_ref()
+            .as_mut()
             .ok_or(LicensingClientError::Verification(
                 LicenseError::UnknownOrRevokedKey,
             ))?;
+        // Discovery validity is not a permanent license to use an expired key.
+        verifier.advance_trusted_time(now);
 
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
             return Err(LicensingClientError::ServerRejected {
@@ -600,10 +602,12 @@ impl LicensingManager {
     ) -> Result<LicenseState, LicensingClientError> {
         let verifier = self
             .verifier
-            .as_ref()
+            .as_mut()
             .ok_or(LicensingClientError::Verification(
                 LicenseError::UnknownOrRevokedKey,
             ))?;
+        // Discovery validity is not a permanent license to use an expired key.
+        verifier.advance_trusted_time(now);
 
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
             return Err(LicensingClientError::ServerRejected {
@@ -2005,6 +2009,46 @@ mod tests {
                 LicenseError::InvalidSignature | LicenseError::MalformedPayload
             )
         ));
+    }
+
+    #[test]
+    fn a_discovered_signing_key_cannot_verify_a_new_activation_after_expiry() {
+        let mut manager = make_test_manager();
+        let short_key_window = String::from_utf8(test_keys_discovery_json())
+            .unwrap()
+            .replace("\"not_after\":2000000000", "\"not_after\":1000100");
+        manager
+            .update_verification_keys(short_key_window.as_bytes(), 1_000_000)
+            .expect("short-lived valid discovery key");
+        let activation_id = "55555555-5555-4555-8555-555555555555";
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            1,
+            1_000_000,
+            1_000_000,
+            1_003_600,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let response = serde_json::to_vec(&ActivationResponse {
+            activation_id: activation_id.to_owned(),
+            signed_entitlement: token,
+            lease_expires_at: 1_003_600,
+            server_time: 1_000_000,
+            key_set_version: "keys-v1".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(
+            manager
+                .process_activation_response(&response, 1_000_150)
+                .unwrap_err(),
+            LicensingClientError::Verification(LicenseError::UnknownOrRevokedKey)
+        );
+        assert!(manager.active_lease().is_none());
     }
 
     #[test]

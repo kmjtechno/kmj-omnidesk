@@ -255,6 +255,12 @@ impl Ed25519SignatureVerifier {
     pub const fn key_count(&self) -> usize {
         self.keys.len()
     }
+
+    /// Advances the verifier's trusted clock before checking a new signature.
+    /// Never rewinds an already trusted key-validity decision.
+    pub fn advance_trusted_time(&mut self, now: u64) {
+        self.trusted_time = self.trusted_time.max(now);
+    }
 }
 
 impl SignatureVerifier for Ed25519SignatureVerifier {
