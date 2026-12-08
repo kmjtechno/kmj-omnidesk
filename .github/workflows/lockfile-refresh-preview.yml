@@ -1,0 +1,40 @@
+name: Temporary deterministic Cargo lockfile refresh
+on:
+  pull_request:
+    branches:
+      - fix/omnidesk-revocation-clock-order-20261123
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/omnidesk-core/Cargo.toml
+      - .github/workflows/lockfile-refresh-preview.yml
+permissions:
+  contents: read
+jobs:
+  generate:
+    if: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve reviewed security updates without disabling audits
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo update -p snow --precise 0.10.2
+          cargo update -p serde_json --precise 1.0.157
+          cargo update -p pin-project-lite --precise 0.2.19
+          cargo metadata --locked --no-deps --format-version 1 > /dev/null
+          python3 - <<'PY'
+          import base64
+          from pathlib import Path
+          data = Path("Cargo.lock").read_bytes()
+          text = base64.b64encode(data).decode("ascii")
+          print("BEGIN_REVIEWED_CARGO_LOCKFILE_BASE64")
+          for i in range(0, len(text), 160):
+              print(text[i:i+160])
+          print("END_REVIEWED_CARGO_LOCKFILE_BASE64")
+          PY
