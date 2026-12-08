@@ -228,6 +228,9 @@ pub struct CachedLease {
     pub known_revocation: RevocationState,
     // Persist trusted Main Platform degradation across offline evaluation.
     pub server_state_floor: Option<LicenseState>,
+    // A failed signed renewal requires fresh cryptographic authorization:
+    // unsigned/unencrypted status ACTIVE must not re-enable this cached lease.
+    pub renewal_reauthorization_required: bool,
 }
 
 impl CachedLease {
@@ -248,7 +251,8 @@ impl CachedLease {
                 last_trusted_server_time: self.last_trusted_server_time,
             });
         }
-        if self.server_state_floor == Some(LicenseState::Restricted)
+        if self.renewal_reauthorization_required
+            || self.server_state_floor == Some(LicenseState::Restricted)
             || now >= self.verified_entitlement.payload.expires_at
         {
             return Ok(LicenseState::Restricted);
@@ -565,6 +569,7 @@ impl LicensingManager {
             grace_expires_at,
             known_revocation: RevocationState::Clear,
             server_state_floor: None,
+            renewal_reauthorization_required: false,
             verified_entitlement: entitlement,
         });
 
@@ -631,6 +636,7 @@ impl LicensingManager {
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
             if let Some(lease) = self.active_lease.as_mut() {
                 lease.server_state_floor = Some(LicenseState::Restricted);
+                lease.renewal_reauthorization_required = true;
             }
             return Err(LicensingClientError::ServerRejected {
                 error: error_resp.error,
@@ -642,6 +648,7 @@ impl LicensingManager {
         let resp: RenewLeaseResponse = serde_json::from_slice(response_bytes).map_err(|_| {
             if let Some(lease) = self.active_lease.as_mut() {
                 lease.server_state_floor = Some(LicenseState::Restricted);
+                lease.renewal_reauthorization_required = true;
             }
             LicensingClientError::InvalidResponseFormat("malformed RenewLeaseResponse")
         })?;
@@ -654,6 +661,7 @@ impl LicensingManager {
         // A newer signed sequence must not roll back the trusted local clock.
         if now < current_lease.last_trusted_server_time {
             current_lease.server_state_floor = Some(LicenseState::Restricted);
+            current_lease.renewal_reauthorization_required = true;
             return Err(LicensingClientError::ClockRollback {
                 now,
                 last_trusted_server_time: current_lease.last_trusted_server_time,
@@ -661,6 +669,7 @@ impl LicensingManager {
         }
         if resp.server_time < current_lease.last_trusted_server_time {
             current_lease.server_state_floor = Some(LicenseState::Restricted);
+            current_lease.renewal_reauthorization_required = true;
             return Err(LicensingClientError::ClockRollback {
                 now: resp.server_time,
                 last_trusted_server_time: current_lease.last_trusted_server_time,
@@ -672,6 +681,7 @@ impl LicensingManager {
         if resp.next_renewal_at <= resp.server_time || resp.next_renewal_at >= resp.lease_expires_at
         {
             current_lease.server_state_floor = Some(LicenseState::Restricted);
+            current_lease.renewal_reauthorization_required = true;
             return Err(LicensingClientError::InvalidResponseFormat(
                 "renewal deadline outside signed lease window",
             ));
@@ -680,6 +690,7 @@ impl LicensingManager {
         let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)
             .inspect_err(|_| {
                 current_lease.server_state_floor = Some(LicenseState::Restricted);
+            current_lease.renewal_reauthorization_required = true;
             })?;
 
         let binding = DeviceBinding {
@@ -707,10 +718,12 @@ impl LicensingManager {
         let entitlement = verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)
             .map_err(|error| {
                 current_lease.server_state_floor = Some(LicenseState::Restricted);
+            current_lease.renewal_reauthorization_required = true;
                 LicensingClientError::Verification(error)
             })?;
         if resp.lease_expires_at != entitlement.payload.lease_expires_at {
             current_lease.server_state_floor = Some(LicenseState::Restricted);
+            current_lease.renewal_reauthorization_required = true;
             return Err(LicensingClientError::InvalidResponseFormat(
                 "lease expiry disagrees with signed entitlement",
             ));
@@ -725,6 +738,7 @@ impl LicensingManager {
             grace_expires_at,
             known_revocation: current_lease.known_revocation,
             server_state_floor: None,
+            renewal_reauthorization_required: false,
             verified_entitlement: entitlement,
         });
 
@@ -1409,6 +1423,60 @@ mod tests {
             LicenseState::Restricted
         );
         assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
+    fn status_active_cannot_clear_a_failed_renewal_without_a_new_signed_lease() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let rejected = br#"{"error":"REPLAY_DETECTED"}"#;
+        assert!(matches!(
+            manager.process_renewal_response(rejected, 1_001_000),
+            Err(LicensingClientError::ServerRejected { .. })
+        ));
+
+        // The status endpoint is not an Ed25519-signed authorization to undo
+        // a prior rejected or unverifiable lease renewal.
+        let still_active = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_050
+        });
+        assert_eq!(
+            manager
+                .process_status_response(still_active.to_string().as_bytes(), 1_001_050)
+                .unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+
+        // A newer valid Ed25519-signed lease may restore authorization.
+        let signed = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            2,
+            1_001_100,
+            1_001_100,
+            1_007_200,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let renewed = serde_json::to_vec(&RenewLeaseResponse {
+            signed_entitlement: signed,
+            lease_expires_at: 1_007_200,
+            next_renewal_at: 1_004_000,
+            server_time: 1_001_100,
+        })
+        .unwrap();
+        assert_eq!(
+            manager.process_renewal_response(&renewed, 1_001_150).unwrap(),
+            LicenseState::Active
+        );
+        manager.check_session_allowed(1_001_160, 0).unwrap();
     }
 
     #[test]
