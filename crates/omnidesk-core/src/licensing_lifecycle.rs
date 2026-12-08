@@ -668,9 +668,8 @@ impl LicensingManager {
         }
 
         let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)
-            .map_err(|error| {
+            .inspect_err(|_| {
                 current_lease.server_state_floor = Some(LicenseState::Restricted);
-                error
             })?;
 
         let binding = DeviceBinding {
