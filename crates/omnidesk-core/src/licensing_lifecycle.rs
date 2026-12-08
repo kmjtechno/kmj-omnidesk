@@ -528,6 +528,12 @@ impl LicensingManager {
 
         let entitlement =
             verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)?;
+        // The unsigned HTTP envelope may not override the signed expiry.
+        if resp.lease_expires_at != entitlement.payload.lease_expires_at {
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "lease expiry disagrees with signed entitlement",
+            ));
+        }
         let state = entitlement.state;
 
         self.active_lease = Some(CachedLease {
@@ -613,8 +619,24 @@ impl LicensingManager {
 
         let current_lease = self
             .active_lease
-            .as_ref()
+            .as_mut()
             .ok_or(LicensingClientError::MissingActiveLease)?;
+
+        // A newer signed sequence must not roll back the trusted local clock.
+        if now < current_lease.last_trusted_server_time {
+            current_lease.server_state_floor = Some(LicenseState::Restricted);
+            return Err(LicensingClientError::ClockRollback {
+                now,
+                last_trusted_server_time: current_lease.last_trusted_server_time,
+            });
+        }
+        if resp.server_time < current_lease.last_trusted_server_time {
+            current_lease.server_state_floor = Some(LicenseState::Restricted);
+            return Err(LicensingClientError::ClockRollback {
+                now: resp.server_time,
+                last_trusted_server_time: current_lease.last_trusted_server_time,
+            });
+        }
 
         let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)?;
 
@@ -642,6 +664,12 @@ impl LicensingManager {
 
         let entitlement =
             verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)?;
+        if resp.lease_expires_at != entitlement.payload.lease_expires_at {
+            current_lease.server_state_floor = Some(LicenseState::Restricted);
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "lease expiry disagrees with signed entitlement",
+            ));
+        }
         let state = entitlement.state;
 
         self.active_lease = Some(CachedLease {
