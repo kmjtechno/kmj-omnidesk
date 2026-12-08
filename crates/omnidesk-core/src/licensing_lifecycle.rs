@@ -629,6 +629,9 @@ impl LicensingManager {
         verifier.advance_trusted_time(now);
 
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
+            if let Some(lease) = self.active_lease.as_mut() {
+                lease.server_state_floor = Some(LicenseState::Restricted);
+            }
             return Err(LicensingClientError::ServerRejected {
                 error: error_resp.error,
                 request_id: error_resp.request_id,
@@ -637,6 +640,9 @@ impl LicensingManager {
         }
 
         let resp: RenewLeaseResponse = serde_json::from_slice(response_bytes).map_err(|_| {
+            if let Some(lease) = self.active_lease.as_mut() {
+                lease.server_state_floor = Some(LicenseState::Restricted);
+            }
             LicensingClientError::InvalidResponseFormat("malformed RenewLeaseResponse")
         })?;
 
@@ -661,7 +667,11 @@ impl LicensingManager {
             });
         }
 
-        let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)?;
+        let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)
+            .map_err(|error| {
+                current_lease.server_state_floor = Some(LicenseState::Restricted);
+                LicensingClientError::Verification(error)
+            })?;
 
         let binding = DeviceBinding {
             activation_id: &current_lease.activation_id,
@@ -685,8 +695,11 @@ impl LicensingManager {
             },
         };
 
-        let entitlement =
-            verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)?;
+        let entitlement = verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)
+            .map_err(|error| {
+                current_lease.server_state_floor = Some(LicenseState::Restricted);
+                LicensingClientError::Verification(error)
+            })?;
         if resp.lease_expires_at != entitlement.payload.lease_expires_at {
             current_lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::InvalidResponseFormat(
@@ -1329,6 +1342,44 @@ mod tests {
     }
 
     #[test]
+    fn explicit_renewal_rejection_restricts_existing_cached_session() {
+        let (mut manager, _) = activated_manager_for_platform_status();
+        let rejected = br#"{"error":"REPLAY_DETECTED"}"#;
+        assert_eq!(
+            manager
+                .process_renewal_response(rejected, 1_001_000)
+                .unwrap_err(),
+            LicensingClientError::ServerRejected {
+                error: "REPLAY_DETECTED".to_owned(),
+                request_id: String::new(),
+                message: None,
+            }
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
+    fn malformed_renewal_reply_restricts_existing_cached_session() {
+        let (mut manager, _) = activated_manager_for_platform_status();
+        let malformed = br#"{"signed_entitlement":"invalid"}"#;
+        assert_eq!(
+            manager
+                .process_renewal_response(malformed, 1_001_000)
+                .unwrap_err(),
+            LicensingClientError::InvalidResponseFormat("malformed RenewLeaseResponse")
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
     fn replay_or_stale_sequence_in_renewal_is_rejected() {
         let mut mgr = make_test_manager();
         let server_signer = test_server_signer();
@@ -1388,6 +1439,11 @@ mod tests {
             err,
             LicensingClientError::Verification(LicenseError::ReplayOrStaleSequence)
         );
+        assert_eq!(
+            mgr.evaluate_state(1_001_100).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(mgr.check_session_allowed(1_001_100, 0).is_err());
     }
 
     #[test]
