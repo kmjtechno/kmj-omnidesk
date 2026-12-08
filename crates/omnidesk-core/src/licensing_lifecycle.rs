@@ -226,8 +226,8 @@ pub struct CachedLease {
     pub renewal_due_at: u64,
     pub grace_expires_at: u64,
     pub known_revocation: RevocationState,
-    // Persist authoritative server restrictions across offline re-evaluation.
-    pub server_restricted: bool,
+    // Persist trusted Main Platform degradation across offline evaluation.
+    pub server_state_floor: Option<LicenseState>,
 }
 
 impl CachedLease {
@@ -248,19 +248,29 @@ impl CachedLease {
                 last_trusted_server_time: self.last_trusted_server_time,
             });
         }
-        if self.server_restricted || now >= self.verified_entitlement.payload.expires_at {
+        if self.server_state_floor == Some(LicenseState::Restricted)
+            || now >= self.verified_entitlement.payload.expires_at
+        {
             return Ok(LicenseState::Restricted);
         }
-        if now < self.renewal_due_at {
-            return Ok(LicenseState::Active);
+        let local_state = if now < self.renewal_due_at {
+            LicenseState::Active
+        } else if now < self.verified_entitlement.payload.lease_expires_at {
+            LicenseState::RenewalDue
+        } else if now < self.grace_expires_at {
+            LicenseState::Grace
+        } else {
+            LicenseState::Restricted
+        };
+        match (self.server_state_floor, local_state) {
+            (Some(LicenseState::Grace), LicenseState::Active | LicenseState::RenewalDue) => {
+                Ok(LicenseState::Grace)
+            }
+            (Some(LicenseState::RenewalDue), LicenseState::Active) => {
+                Ok(LicenseState::RenewalDue)
+            }
+            _ => Ok(local_state),
         }
-        if now < self.verified_entitlement.payload.lease_expires_at {
-            return Ok(LicenseState::RenewalDue);
-        }
-        if now < self.grace_expires_at {
-            return Ok(LicenseState::Grace);
-        }
-        Ok(LicenseState::Restricted)
     }
 }
 
@@ -529,7 +539,7 @@ impl LicensingManager {
             renewal_due_at,
             grace_expires_at,
             known_revocation: RevocationState::Clear,
-            server_restricted: false,
+            server_state_floor: None,
             verified_entitlement: entitlement,
         });
 
@@ -643,7 +653,7 @@ impl LicensingManager {
             renewal_due_at,
             grace_expires_at,
             known_revocation: current_lease.known_revocation,
-            server_restricted: false,
+            server_state_floor: None,
             verified_entitlement: entitlement,
         });
 
@@ -703,9 +713,9 @@ impl LicensingManager {
         }
         if !matches!(
             resp.state.as_str(),
-            "ACTIVE" | "RENEWAL_DUE" | "GRACE" | "RESTRICTED" | "REACTIVATED" | "REVOKED"
+            "ACTIVE" | "RENEWAL_DUE" | "GRACE" | "RESTRICTED" | "REVOKED"
         ) {
-            lease.server_restricted = true;
+            lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::InvalidResponseFormat(
                 "unknown activation status state",
             ));
@@ -721,22 +731,26 @@ impl LicensingManager {
             });
         }
         if resp.sequence != lease.last_accepted_sequence {
-            lease.server_restricted = true;
+            lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::Verification(
                 LicenseError::ReplayOrStaleSequence,
             ));
         }
         if resp.state == "RESTRICTED" {
-            lease.server_restricted = true;
+            lease.server_state_floor = Some(LicenseState::Restricted);
             return Ok(LicenseState::Restricted);
         }
-        if resp.state == "ACTIVE" && (resp.reason_code.is_some() || !resp.reason_codes.is_empty()) {
-            lease.server_restricted = true;
+        if resp.reason_code.is_some() || !resp.reason_codes.is_empty() {
+            lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::InvalidResponseFormat(
-                "active status conflicts with reason codes",
+                "licensing status conflicts with reason codes",
             ));
         }
-        lease.server_restricted = false;
+        lease.server_state_floor = match resp.state.as_str() {
+            "RENEWAL_DUE" => Some(LicenseState::RenewalDue),
+            "GRACE" => Some(LicenseState::Grace),
+            _ => None,
+        };
         lease.evaluate_state(now)
     }
 
@@ -1503,6 +1517,92 @@ mod tests {
         ));
         assert_eq!(
             manager.evaluate_state(1_001_100).unwrap(),
+            LicenseState::Restricted
+        );
+    }
+
+    #[test]
+    fn platform_grace_cannot_upgrade_to_offline_active() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let grace = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "GRACE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(grace.to_string().as_bytes(), 1_001_000)
+                .unwrap(),
+            LicenseState::Grace
+        );
+        assert_eq!(manager.evaluate_state(1_001_050).unwrap(), LicenseState::Grace);
+        assert_eq!(
+            manager.evaluate_state(1_086_401).unwrap(),
+            LicenseState::Restricted
+        );
+    }
+
+    #[test]
+    fn platform_renewal_due_cannot_upgrade_to_offline_active() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let due = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "RENEWAL_DUE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(due.to_string().as_bytes(), 1_001_000)
+                .unwrap(),
+            LicenseState::RenewalDue
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::RenewalDue
+        );
+    }
+
+    #[test]
+    fn platform_grace_with_conflicting_restriction_reason_fails_closed() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let inconsistent = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "GRACE",
+            "reason_codes": ["ENTITLEMENT_INACTIVE"],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert!(matches!(
+            manager.process_status_response(inconsistent.to_string().as_bytes(), 1_001_000),
+            Err(LicensingClientError::InvalidResponseFormat(_))
+        ));
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
+    fn unsupported_reactivated_state_is_not_trusted_as_active() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let unknown = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "REACTIVATED",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert!(matches!(
+            manager.process_status_response(unknown.to_string().as_bytes(), 1_001_000),
+            Err(LicensingClientError::InvalidResponseFormat(_))
+        ));
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
             LicenseState::Restricted
         );
     }
