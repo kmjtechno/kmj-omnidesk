@@ -2037,10 +2037,7 @@ mod tests {
         manager
             .update_verification_keys(stale_discovery.as_bytes(), 1_000_050)
             .expect("discovery may contain a key that has expired since the last check");
-        assert_eq!(
-            manager.verifier.as_ref().unwrap().trusted_time(),
-            1_000_250
-        );
+        assert_eq!(manager.verifier.as_ref().unwrap().trusted_time(), 1_000_250);
 
         let activation_id = "55555555-5555-4555-8555-555555555555";
         let token = make_signed_entitlement_token(
