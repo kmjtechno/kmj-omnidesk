@@ -705,6 +705,16 @@ impl LicensingManager {
                 "lease expiry disagrees with signed entitlement",
             ));
         }
+        // next_renewal_at is an unsigned HTTP field. It must be a checkpoint
+        // strictly inside the Ed25519-signed lease, never an extension of ACTIVE.
+        if resp.next_renewal_at <= resp.server_time
+            || resp.next_renewal_at >= entitlement.payload.lease_expires_at
+        {
+            current_lease.server_state_floor = Some(LicenseState::Restricted);
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "renewal deadline outside signed lease window",
+            ));
+        }
         let state = entitlement.state;
 
         self.active_lease = Some(CachedLease {
@@ -1286,6 +1296,46 @@ mod tests {
                 .unwrap_err(),
             LicensingClientError::InvalidResponseFormat(
                 "lease expiry disagrees with signed entitlement"
+            )
+        );
+        assert_eq!(manager.active_lease().unwrap().last_accepted_sequence, 1);
+        assert_eq!(
+            manager.evaluate_state(1_001_850).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_850, 0).is_err());
+    }
+
+    #[test]
+    fn unsigned_renewal_deadline_cannot_extend_active_beyond_signed_lease() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            2,
+            1_001_800,
+            1_001_800,
+            1_007_200,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let response = serde_json::to_vec(&RenewLeaseResponse {
+            signed_entitlement: token,
+            lease_expires_at: 1_007_200,
+            next_renewal_at: 1_086_000,
+            server_time: 1_001_800,
+        })
+        .unwrap();
+
+        assert_eq!(
+            manager
+                .process_renewal_response(&response, 1_001_850)
+                .unwrap_err(),
+            LicensingClientError::InvalidResponseFormat(
+                "renewal deadline outside signed lease window"
             )
         );
         assert_eq!(manager.active_lease().unwrap().last_accepted_sequence, 1);
