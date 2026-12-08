@@ -1519,7 +1519,11 @@ mod tests {
             manager.evaluate_state(1_001_050).unwrap(),
             LicenseState::Restricted
         );
-        assert!(manager.check_capability(1_001_050, "remote.interactive").is_err());
+        assert!(
+            manager
+                .check_capability(1_001_050, "remote.interactive")
+                .is_err()
+        );
     }
 
     #[test]
