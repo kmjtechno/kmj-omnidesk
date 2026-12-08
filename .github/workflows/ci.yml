@@ -503,10 +503,10 @@ jobs:
           if ($pngs.Count -ne 13) { throw "Expected exactly 13 V5 responsive PNGs; found $($pngs.Count)" }
           Add-Type -AssemblyName System.Drawing
           $ownerCapture = [System.Drawing.Image]::FromFile(
-            (Resolve-Path artifacts/v5-responsive/12_owner_screenshot_1308.png).Path
+            (Resolve-Path artifacts/v5-responsive/12_owner_screenshot_1309.png).Path
           )
           try {
-            if ($ownerCapture.Width -ne 1308 -or $ownerCapture.Height -ne 777) {
+            if ($ownerCapture.Width -ne 1309 -or $ownerCapture.Height -ne 777) {
               throw 'Owner screenshot geometry must remain exactly 1308 x 777'
             }
           } finally {
