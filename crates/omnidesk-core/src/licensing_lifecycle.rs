@@ -690,7 +690,7 @@ impl LicensingManager {
         let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)
             .inspect_err(|_| {
                 current_lease.server_state_floor = Some(LicenseState::Restricted);
-            current_lease.renewal_reauthorization_required = true;
+                current_lease.renewal_reauthorization_required = true;
             })?;
 
         let binding = DeviceBinding {
@@ -718,7 +718,7 @@ impl LicensingManager {
         let entitlement = verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)
             .map_err(|error| {
                 current_lease.server_state_floor = Some(LicenseState::Restricted);
-            current_lease.renewal_reauthorization_required = true;
+                current_lease.renewal_reauthorization_required = true;
                 LicensingClientError::Verification(error)
             })?;
         if resp.lease_expires_at != entitlement.payload.lease_expires_at {
