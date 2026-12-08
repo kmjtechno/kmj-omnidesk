@@ -439,8 +439,7 @@ impl LicensingManager {
             .map_or(0, |lease| lease.last_trusted_server_time);
         let verified_time = trusted_time.max(previous_time).max(lease_time);
         let verifier = verifier_from_main_platform_keys(response_bytes, verified_time)?;
-        if let (Some(previous), Some(lease)) =
-            (self.verifier.as_ref(), self.active_lease.as_mut())
+        if let (Some(previous), Some(lease)) = (self.verifier.as_ref(), self.active_lease.as_mut())
         {
             // A revoked/removed/rotated signing key must not leave the old
             // cached lease authorized after an explicit key-set refresh.
@@ -2034,7 +2033,10 @@ mod tests {
     #[test]
     fn removing_signing_key_in_refresh_revokes_cached_lease() {
         let (mut manager, activation_id) = activated_manager_for_platform_status();
-        assert_eq!(manager.evaluate_state(1_000_100).unwrap(), LicenseState::Active);
+        assert_eq!(
+            manager.evaluate_state(1_000_100).unwrap(),
+            LicenseState::Active
+        );
         let refreshed = String::from_utf8(test_keys_discovery_json())
             .unwrap()
             .replace(TEST_KID, "replacement-signing-key");
