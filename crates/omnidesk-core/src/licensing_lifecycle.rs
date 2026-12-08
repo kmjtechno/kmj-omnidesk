@@ -691,12 +691,14 @@ impl LicensingManager {
             .ok_or(LicensingClientError::MissingActiveLease)?;
 
         if resp.activation_id != lease.activation_id {
+            lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::Verification(
                 LicenseError::DeviceBindingMismatch,
             ));
         }
 
         if now < lease.last_trusted_server_time {
+            lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::ClockRollback {
                 now,
                 last_trusted_server_time: lease.last_trusted_server_time,
@@ -704,6 +706,7 @@ impl LicensingManager {
         }
         // Never decrease the trusted timestamp using a stale server response.
         if resp.server_time < lease.last_trusted_server_time {
+            lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::ClockRollback {
                 now: resp.server_time,
                 last_trusted_server_time: lease.last_trusted_server_time,
@@ -1471,6 +1474,55 @@ mod tests {
     }
 
     #[test]
+    fn platform_mismatched_activation_id_revokes_cached_session_permissions() {
+        let (mut manager, _) = activated_manager_for_platform_status();
+        let invalid = serde_json::json!({
+            "activation_id": "99999999-9999-4999-8999-999999999999",
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(invalid.to_string().as_bytes(), 1_001_000)
+                .unwrap_err(),
+            LicensingClientError::Verification(LicenseError::DeviceBindingMismatch)
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
+    fn local_clock_rollback_on_status_restricts_cached_session() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let response = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(response.to_string().as_bytes(), 999_999)
+                .unwrap_err(),
+            LicensingClientError::ClockRollback {
+                now: 999_999,
+                last_trusted_server_time: 1_000_000
+            }
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_capability(1_001_050, "remote.interactive").is_err());
+    }
+
+    #[test]
     fn stale_server_timestamp_is_rejected_without_lowering_trust() {
         let (mut manager, activation_id) = activated_manager_for_platform_status();
         let response = serde_json::json!({
@@ -1497,6 +1549,11 @@ mod tests {
                 .last_trusted_server_time,
             1_000_000
         );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
     }
 
     #[test]
