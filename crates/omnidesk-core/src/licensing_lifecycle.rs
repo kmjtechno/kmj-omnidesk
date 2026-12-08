@@ -105,9 +105,12 @@ pub struct RenewLeaseResponse {
 pub struct ActivationStatusResponse {
     pub activation_id: String,
     pub state: String,
+    #[serde(alias = "current_sequence")]
     pub sequence: u64,
     #[serde(default)]
     pub reason_code: Option<String>,
+    #[serde(default)]
+    pub reason_codes: Vec<String>,
     #[serde(default)]
     pub revoked_at: Option<u64>,
     pub server_time: u64,
@@ -118,6 +121,8 @@ pub struct ActivationStatusResponse {
 #[serde(deny_unknown_fields)]
 pub struct LicensingErrorResponse {
     pub error: String,
+    // Main Platform may return a safe error code without a request ID.
+    #[serde(default)]
     pub request_id: String,
     #[serde(default)]
     pub retry_after_seconds: Option<u64>,
@@ -221,6 +226,8 @@ pub struct CachedLease {
     pub renewal_due_at: u64,
     pub grace_expires_at: u64,
     pub known_revocation: RevocationState,
+    // Persist authoritative server restrictions across offline re-evaluation.
+    pub server_restricted: bool,
 }
 
 impl CachedLease {
@@ -241,7 +248,7 @@ impl CachedLease {
                 last_trusted_server_time: self.last_trusted_server_time,
             });
         }
-        if now >= self.verified_entitlement.payload.expires_at {
+        if self.server_restricted || now >= self.verified_entitlement.payload.expires_at {
             return Ok(LicenseState::Restricted);
         }
         if now < self.renewal_due_at {
@@ -522,6 +529,7 @@ impl LicensingManager {
             renewal_due_at,
             grace_expires_at,
             known_revocation: RevocationState::Clear,
+            server_restricted: false,
             verified_entitlement: entitlement,
         });
 
@@ -635,6 +643,7 @@ impl LicensingManager {
             renewal_due_at,
             grace_expires_at,
             known_revocation: current_lease.known_revocation,
+            server_restricted: false,
             verified_entitlement: entitlement,
         });
 
@@ -685,16 +694,51 @@ impl LicensingManager {
                 last_trusted_server_time: lease.last_trusted_server_time,
             });
         }
+        // Never decrease the trusted timestamp using a stale server response.
+        if resp.server_time < lease.last_trusted_server_time {
+            return Err(LicensingClientError::ClockRollback {
+                now: resp.server_time,
+                last_trusted_server_time: lease.last_trusted_server_time,
+            });
+        }
+        if !matches!(
+            resp.state.as_str(),
+            "ACTIVE" | "RENEWAL_DUE" | "GRACE" | "RESTRICTED" | "REACTIVATED" | "REVOKED"
+        ) {
+            lease.server_restricted = true;
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "unknown activation status state",
+            ));
+        }
 
         lease.last_trusted_server_time = resp.server_time;
-
         if resp.state == "REVOKED" {
             lease.known_revocation = RevocationState::ActivationRevoked;
             return Err(LicensingClientError::Revoked {
-                reason: resp.reason_code,
+                reason: resp
+                    .reason_code
+                    .or_else(|| resp.reason_codes.first().cloned()),
             });
         }
-
+        if resp.sequence != lease.last_accepted_sequence {
+            lease.server_restricted = true;
+            return Err(LicensingClientError::Verification(
+                LicenseError::ReplayOrStaleSequence,
+            ));
+        }
+        if resp.state == "RESTRICTED" {
+            lease.server_restricted = true;
+            return Ok(LicenseState::Restricted);
+        }
+        if resp.state == "ACTIVE"
+            && (resp.reason_code.is_some() || !resp.reason_codes.is_empty())
+        {
+            lease.server_restricted = true;
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "active status conflicts with reason codes",
+            ));
+        }
+        lease.server_restricted = false;
         lease.evaluate_state(now)
     }
 
@@ -928,6 +972,39 @@ mod tests {
         mgr.update_verification_keys(&test_keys_discovery_json(), 1_000_000)
             .expect("valid keys discovery");
         mgr
+    }
+
+    fn activated_manager_for_platform_status() -> (LicensingManager, String) {
+        let mut manager = make_test_manager();
+        let activation_id = "55555555-5555-4555-8555-555555555555".to_owned();
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            1,
+            1_000_000,
+            1_000_000,
+            1_003_600,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let response = serde_json::to_vec(&ActivationResponse {
+            activation_id: activation_id.clone(),
+            signed_entitlement: token,
+            lease_expires_at: 1_003_600,
+            server_time: 1_000_000,
+            key_set_version: "keys-v1".to_owned(),
+        })
+        .expect("valid activation response");
+        assert_eq!(
+            manager
+                .process_activation_response(&response, 1_000_050)
+                .expect("valid signed activation"),
+            LicenseState::Active
+        );
+        (manager, activation_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1274,6 +1351,7 @@ mod tests {
             state: "REVOKED".to_owned(),
             sequence: 1,
             reason_code: Some("DEVICE_TRANSFERRED".to_owned()),
+            reason_codes: vec![],
             revoked_at: Some(1_001_000),
             server_time: 1_001_000,
         })
@@ -1295,6 +1373,143 @@ mod tests {
             Err(LicensingClientError::Revoked { .. })
         ));
         assert!(mgr.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
+    fn platform_restricted_status_persists_and_fails_closed_offline() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let response = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "RESTRICTED",
+            "reason_codes": ["LICENSE_NOT_YET_ACTIVE"],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(response.to_string().as_bytes(), 1_001_000)
+                .expect("valid platform restriction"),
+            LicenseState::Restricted
+        );
+        assert_eq!(manager.evaluate_state(1_001_050).unwrap(), LicenseState::Restricted);
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+
+        let active = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_100
+        });
+        assert_eq!(
+            manager
+                .process_status_response(active.to_string().as_bytes(), 1_001_100)
+                .unwrap(),
+            LicenseState::Active
+        );
+        manager.check_session_allowed(1_001_100, 0).unwrap();
+    }
+
+    #[test]
+    fn platform_revocation_reason_codes_persist_without_offline_grace() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let response = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "REVOKED",
+            "reason_codes": ["LICENSE_REVOKED"],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(response.to_string().as_bytes(), 1_001_000)
+                .unwrap_err(),
+            LicensingClientError::Revoked {
+                reason: Some("LICENSE_REVOKED".to_owned())
+            }
+        );
+        assert!(matches!(
+            manager.evaluate_state(1_001_100),
+            Err(LicensingClientError::Revoked { .. })
+        ));
+    }
+
+    #[test]
+    fn platform_sequence_mismatch_does_not_leave_old_lease_active() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let response = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 2,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(response.to_string().as_bytes(), 1_001_000)
+                .unwrap_err(),
+            LicensingClientError::Verification(LicenseError::ReplayOrStaleSequence)
+        );
+        assert_eq!(manager.evaluate_state(1_001_050).unwrap(), LicenseState::Restricted);
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
+    fn stale_server_timestamp_is_rejected_without_lowering_trust() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let response = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 999_999
+        });
+        assert_eq!(
+            manager
+                .process_status_response(response.to_string().as_bytes(), 1_001_000)
+                .unwrap_err(),
+            LicensingClientError::ClockRollback {
+                now: 999_999,
+                last_trusted_server_time: 1_000_000
+            }
+        );
+        assert_eq!(
+            manager.active_lease.as_ref().unwrap().last_trusted_server_time,
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn unrecognized_platform_status_fails_closed_without_granting_control() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let response = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "UNKNOWN",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert!(matches!(
+            manager.process_status_response(response.to_string().as_bytes(), 1_001_000),
+            Err(LicensingClientError::InvalidResponseFormat(_))
+        ));
+        assert_eq!(manager.evaluate_state(1_001_100).unwrap(), LicenseState::Restricted);
+    }
+
+    #[test]
+    fn platform_license_error_without_request_id_keeps_explicit_error_code() {
+        let mut manager = make_test_manager();
+        let response = br#"{"error":"REPLAY_DETECTED"}"#;
+        assert_eq!(
+            manager
+                .process_activation_response(response, 1_000_100)
+                .unwrap_err(),
+            LicensingClientError::ServerRejected {
+                error: "REPLAY_DETECTED".to_owned(),
+                request_id: String::new(),
+                message: None
+            }
+        );
     }
 
     #[test]
