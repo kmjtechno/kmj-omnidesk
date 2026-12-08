@@ -261,6 +261,11 @@ impl Ed25519SignatureVerifier {
     pub fn advance_trusted_time(&mut self, now: u64) {
         self.trusted_time = self.trusted_time.max(now);
     }
+
+    #[must_use]
+    pub const fn trusted_time(&self) -> u64 {
+        self.trusted_time
+    }
 }
 
 impl SignatureVerifier for Ed25519SignatureVerifier {
