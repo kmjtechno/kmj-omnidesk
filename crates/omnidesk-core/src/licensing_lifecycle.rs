@@ -1473,7 +1473,9 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            manager.process_renewal_response(&renewed, 1_001_150).unwrap(),
+            manager
+                .process_renewal_response(&renewed, 1_001_150)
+                .unwrap(),
             LicenseState::Active
         );
         manager.check_session_allowed(1_001_160, 0).unwrap();
