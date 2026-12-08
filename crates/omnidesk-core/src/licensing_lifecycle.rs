@@ -673,6 +673,11 @@ impl LicensingManager {
         now: u64,
     ) -> Result<LicenseState, LicensingClientError> {
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
+            // An explicit server rejection is not a network timeout. Never
+            // continue authorizing cached sessions using a rejected status.
+            if let Some(lease) = self.active_lease.as_mut() {
+                lease.server_state_floor = Some(LicenseState::Restricted);
+            }
             return Err(LicensingClientError::ServerRejected {
                 error: error_resp.error,
                 request_id: error_resp.request_id,
@@ -680,10 +685,17 @@ impl LicensingManager {
             });
         }
 
-        let resp: ActivationStatusResponse =
-            serde_json::from_slice(response_bytes).map_err(|_| {
-                LicensingClientError::InvalidResponseFormat("malformed ActivationStatusResponse")
-            })?;
+        let resp: ActivationStatusResponse = match serde_json::from_slice(response_bytes) {
+            Ok(response) => response,
+            Err(_) => {
+                if let Some(lease) = self.active_lease.as_mut() {
+                    lease.server_state_floor = Some(LicenseState::Restricted);
+                }
+                return Err(LicensingClientError::InvalidResponseFormat(
+                    "malformed ActivationStatusResponse",
+                ));
+            }
+        };
 
         let lease = self
             .active_lease
@@ -1666,6 +1678,46 @@ mod tests {
         assert_eq!(
             manager.evaluate_state(1_001_050).unwrap(),
             LicenseState::Restricted
+        );
+    }
+
+    #[test]
+    fn explicit_platform_status_error_restricts_existing_cached_sessions() {
+        let (mut manager, _) = activated_manager_for_platform_status();
+        let error = br#"{"error":"FORBIDDEN"}"#;
+        assert_eq!(
+            manager.process_status_response(error, 1_001_000).unwrap_err(),
+            LicensingClientError::ServerRejected {
+                error: "FORBIDDEN".to_owned(),
+                request_id: String::new(),
+                message: None,
+            }
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_050, 0).is_err());
+    }
+
+    #[test]
+    fn malformed_platform_status_does_not_leave_cached_active() {
+        let (mut manager, _) = activated_manager_for_platform_status();
+        let malformed = br#"{"activation_id":"not-a-real-status","state":"ACTIVE"}"#;
+        assert_eq!(
+            manager
+                .process_status_response(malformed, 1_001_000)
+                .unwrap_err(),
+            LicensingClientError::InvalidResponseFormat("malformed ActivationStatusResponse")
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(
+            manager
+                .check_capability(1_001_050, "remote.interactive")
+                .is_err()
         );
     }
 
