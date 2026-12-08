@@ -235,7 +235,7 @@ pub struct CachedLease {
 
 impl CachedLease {
     // Fail closed until a fresh, higher-sequence Ed25519-signed renewal succeeds.
-    fn require_signed_renewal(&mut self) {
+    const fn require_signed_renewal(&mut self) {
         self.server_state_floor = Some(LicenseState::Restricted);
         self.renewal_reauthorization_required = true;
     }
