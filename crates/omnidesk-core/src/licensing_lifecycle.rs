@@ -666,6 +666,17 @@ impl LicensingManager {
                 last_trusted_server_time: current_lease.last_trusted_server_time,
             });
         }
+        // Reject untrusted renewal scheduling fields before interpreting them
+        // as part of the signature-verification lifecycle state. The envelope
+        // lease expiry is checked against Ed25519 claims below.
+        if resp.next_renewal_at <= resp.server_time
+            || resp.next_renewal_at >= resp.lease_expires_at
+        {
+            current_lease.server_state_floor = Some(LicenseState::Restricted);
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "renewal deadline outside signed lease window",
+            ));
+        }
 
         let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)
             .inspect_err(|_| {
@@ -703,16 +714,6 @@ impl LicensingManager {
             current_lease.server_state_floor = Some(LicenseState::Restricted);
             return Err(LicensingClientError::InvalidResponseFormat(
                 "lease expiry disagrees with signed entitlement",
-            ));
-        }
-        // next_renewal_at is an unsigned HTTP field. It must be a checkpoint
-        // strictly inside the Ed25519-signed lease, never an extension of ACTIVE.
-        if resp.next_renewal_at <= resp.server_time
-            || resp.next_renewal_at >= entitlement.payload.lease_expires_at
-        {
-            current_lease.server_state_floor = Some(LicenseState::Restricted);
-            return Err(LicensingClientError::InvalidResponseFormat(
-                "renewal deadline outside signed lease window",
             ));
         }
         let state = entitlement.state;
