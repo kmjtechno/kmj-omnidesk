@@ -730,9 +730,7 @@ impl LicensingManager {
             lease.server_restricted = true;
             return Ok(LicenseState::Restricted);
         }
-        if resp.state == "ACTIVE"
-            && (resp.reason_code.is_some() || !resp.reason_codes.is_empty())
-        {
+        if resp.state == "ACTIVE" && (resp.reason_code.is_some() || !resp.reason_codes.is_empty()) {
             lease.server_restricted = true;
             return Err(LicensingClientError::InvalidResponseFormat(
                 "active status conflicts with reason codes",
@@ -1391,7 +1389,10 @@ mod tests {
                 .expect("valid platform restriction"),
             LicenseState::Restricted
         );
-        assert_eq!(manager.evaluate_state(1_001_050).unwrap(), LicenseState::Restricted);
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
         assert!(manager.check_session_allowed(1_001_050, 0).is_err());
 
         let active = serde_json::json!({
@@ -1450,7 +1451,10 @@ mod tests {
                 .unwrap_err(),
             LicensingClientError::Verification(LicenseError::ReplayOrStaleSequence)
         );
-        assert_eq!(manager.evaluate_state(1_001_050).unwrap(), LicenseState::Restricted);
+        assert_eq!(
+            manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
         assert!(manager.check_session_allowed(1_001_050, 0).is_err());
     }
 
@@ -1474,7 +1478,11 @@ mod tests {
             }
         );
         assert_eq!(
-            manager.active_lease.as_ref().unwrap().last_trusted_server_time,
+            manager
+                .active_lease
+                .as_ref()
+                .unwrap()
+                .last_trusted_server_time,
             1_000_000
         );
     }
@@ -1493,7 +1501,10 @@ mod tests {
             manager.process_status_response(response.to_string().as_bytes(), 1_001_000),
             Err(LicensingClientError::InvalidResponseFormat(_))
         ));
-        assert_eq!(manager.evaluate_state(1_001_100).unwrap(), LicenseState::Restricted);
+        assert_eq!(
+            manager.evaluate_state(1_001_100).unwrap(),
+            LicenseState::Restricted
+        );
     }
 
     #[test]
