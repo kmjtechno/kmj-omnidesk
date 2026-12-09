@@ -85,16 +85,16 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "relay ratio divides by relayed bytes instead of total bytes",
         "crates/omnidesk-core/src/relay.rs",
-        "        let scaled = self.relayed_bytes.saturating_mul(10_000) / total;",
-        "        let scaled = self.relayed_bytes.saturating_mul(10_000)\n"
-        "            / self.relayed_bytes.max(1);",
+        "        let scaled = u128::from(self.relayed_bytes) * 10_000 / total;",
+        "        let scaled = u128::from(self.relayed_bytes) * 10_000\n"
+        "            / u128::from(self.relayed_bytes).max(1);",
         "relay::tests",
     ),
     Mutation(
         "relay session minutes drop the round-up ceiling",
         "crates/omnidesk-core/src/relay.rs",
-        "        if self.relay_session_seconds.is_multiple_of(60) {",
-        "        if true {",
+        "        let billed = if !duration.as_secs().is_multiple_of(60) || duration.subsec_nanos() != 0 {",
+        "        let billed = if false {",
         "relay::tests",
     ),
     Mutation(
