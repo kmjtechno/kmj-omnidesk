@@ -428,7 +428,10 @@ mod tests {
             .stream
             .shutdown(Shutdown::Write)
             .expect("simulate local socket write failure");
-        assert!(matches!(client.send(b"partial"), Err(TransportError::Io(_))));
+        assert!(matches!(
+            client.send(b"partial"),
+            Err(TransportError::Io(_))
+        ));
         assert_eq!(client.send(b"retry"), Err(TransportError::Closed));
     }
 
