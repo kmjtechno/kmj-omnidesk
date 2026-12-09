@@ -894,11 +894,17 @@ impl LicensingManager {
                 "licensing status conflicts with reason codes",
             ));
         }
-        lease.server_state_floor = match resp.state.as_str() {
-            "RENEWAL_DUE" => Some(LicenseState::RenewalDue),
-            "GRACE" => Some(LicenseState::Grace),
-            _ => None,
-        };
+        // Status is not an Ed25519-signed entitlement. A later plain ACTIVE,
+        // RENEWAL_DUE or GRACE response cannot clear a previous server
+        // restriction on the same signed sequence; only a newly verified
+        // higher-sequence lease can restore session authority.
+        if lease.server_state_floor != Some(LicenseState::Restricted) {
+            lease.server_state_floor = match resp.state.as_str() {
+                "RENEWAL_DUE" => Some(LicenseState::RenewalDue),
+                "GRACE" => Some(LicenseState::Grace),
+                _ => None,
+            };
+        }
         lease.evaluate_state(now)
     }
 
@@ -1823,13 +1829,14 @@ mod tests {
             "current_sequence": 1,
             "server_time": 1_001_100
         });
+        // A plain status cannot reauthorize the old, unchanged signed lease.
         assert_eq!(
             manager
                 .process_status_response(active.to_string().as_bytes(), 1_001_100)
                 .unwrap(),
-            LicenseState::Active
+            LicenseState::Restricted
         );
-        manager.check_session_allowed(1_001_100, 0).unwrap();
+        assert!(manager.check_session_allowed(1_001_100, 0).is_err());
     }
 
     #[test]
