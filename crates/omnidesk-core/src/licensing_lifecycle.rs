@@ -99,6 +99,17 @@ pub struct RenewLeaseResponse {
     pub server_time: u64,
 }
 
+/// Wire response from the owner-authorized renewal-challenge endpoint.
+/// This envelope is not itself an entitlement or a grant of permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewalChallengeResponse {
+    pub activation_id: String,
+    pub proof_scheme: String,
+    pub server_challenge: String,
+    pub expires_in: u64,
+}
+
 /// Wire response payload from `GET /api/v1/licensing/omnidesk/activations/{id}/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -618,6 +629,48 @@ impl LicensingManager {
             client_nonce: client_nonce.to_owned(),
             client_version: self.client_version.clone(),
         })
+    }
+
+    /// Accepts a Main Platform renewal challenge only for this signed activation.
+    /// A challenge is proof input, never permission to start a remote session.
+    ///
+    /// # Errors
+    ///
+    /// Rejects malformed challenges, missing leases, wrong activation IDs or
+    /// proof schemes before signing any renewal request.
+    pub fn create_renewal_request_from_challenge_response(
+        &self,
+        response_bytes: &[u8],
+        client_nonce: &str,
+    ) -> Result<RenewLeaseRequest, LicensingClientError> {
+        if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
+            return Err(LicensingClientError::ServerRejected {
+                error: error_resp.error,
+                request_id: error_resp.request_id,
+                message: error_resp.message,
+            });
+        }
+        let challenge: RenewalChallengeResponse = serde_json::from_slice(response_bytes).map_err(|_| {
+            LicensingClientError::InvalidResponseFormat("malformed RenewalChallengeResponse")
+        })?;
+        let lease = self
+            .active_lease
+            .as_ref()
+            .ok_or(LicensingClientError::MissingActiveLease)?;
+        if challenge.activation_id != lease.activation_id {
+            return Err(LicensingClientError::Verification(
+                LicenseError::DeviceBindingMismatch,
+            ));
+        }
+        if challenge.proof_scheme != RENEWAL_PROOF_SCHEME
+            || challenge.server_challenge.trim().is_empty()
+            || challenge.expires_in == 0
+        {
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "invalid renewal challenge",
+            ));
+        }
+        self.create_renewal_request(&challenge.server_challenge, client_nonce)
     }
 
     /// Processes a lease renewal response, verifying strictly monotonic sequence advance.
@@ -2019,6 +2072,59 @@ mod tests {
             manager.evaluate_state(1_001_050).unwrap(),
             LicenseState::Restricted
         );
+    }
+
+    #[test]
+    fn renewal_challenge_must_match_active_activation_and_proof_scheme() {
+        let (manager, activation_id) = activated_manager_for_platform_status();
+        let good = serde_json::json!({
+            "activation_id": activation_id,
+            "proof_scheme": RENEWAL_PROOF_SCHEME,
+            "server_challenge": "nonce-from-main-platform",
+            "expires_in": 120,
+        });
+        let request = manager
+            .create_renewal_request_from_challenge_response(
+                &serde_json::to_vec(&good).unwrap(),
+                "new-client-nonce",
+            )
+            .unwrap();
+        assert_eq!(request.activation_id, activation_id);
+        assert_eq!(request.server_challenge, "nonce-from-main-platform");
+        assert_eq!(request.proof_scheme, RENEWAL_PROOF_SCHEME);
+        assert!(!request.device_signature.is_empty());
+
+        let mut wrong_activation = good.clone();
+        wrong_activation["activation_id"] = serde_json::json!(
+            "11111111-1111-4111-8111-111111111111"
+        );
+        assert_eq!(
+            manager.create_renewal_request_from_challenge_response(
+                &serde_json::to_vec(&wrong_activation).unwrap(),
+                "new-client-nonce",
+            ),
+            Err(LicensingClientError::Verification(
+                LicenseError::DeviceBindingMismatch,
+            )),
+        );
+
+        for field in ["proof_scheme", "server_challenge", "expires_in"] {
+            let mut invalid = good.clone();
+            invalid[field] = if field == "expires_in" {
+                serde_json::json!(0)
+            } else {
+                serde_json::json!("")
+            };
+            assert_eq!(
+                manager.create_renewal_request_from_challenge_response(
+                    &serde_json::to_vec(&invalid).unwrap(),
+                    "new-client-nonce",
+                ),
+                Err(LicensingClientError::InvalidResponseFormat(
+                    "invalid renewal challenge",
+                )),
+            );
+        }
     }
 
     #[test]
