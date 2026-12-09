@@ -160,12 +160,14 @@ impl RelayUsageMetrics {
     /// `0` when no traffic has been metered rather than dividing by zero.
     #[must_use]
     pub fn relay_ratio_bps(&self) -> u16 {
-        let total = self.relayed_bytes.saturating_add(self.direct_bytes);
+        // Use a wider intermediate: saturating u64 multiplication silently
+        // underreports near the counter ceiling (even 100% relay traffic).
+        let total = u128::from(self.relayed_bytes) + u128::from(self.direct_bytes);
         if total == 0 {
             return 0;
         }
 
-        let scaled = self.relayed_bytes.saturating_mul(10_000) / total;
+        let scaled = u128::from(self.relayed_bytes) * 10_000 / total;
         u16::try_from(scaled).unwrap_or(10_000)
     }
 
@@ -462,6 +464,22 @@ mod tests {
     /// overstates, which is the direction a cost report should err in.
     ///
     /// Mutation: `saturating_add` -> `+=`. Fails.
+    #[test]
+    fn relay_ratio_stays_exact_at_saturating_u64_counter_limits() {
+        let mut all_relayed = RelayUsageMetrics::default();
+        all_relayed.relayed_bytes = u64::MAX;
+        assert_eq!(all_relayed.relay_ratio_bps(), 10_000);
+
+        let mut half_relayed = RelayUsageMetrics::default();
+        half_relayed.relayed_bytes = u64::MAX;
+        half_relayed.direct_bytes = u64::MAX;
+        assert_eq!(half_relayed.relay_ratio_bps(), 5_000);
+
+        let mut all_direct = RelayUsageMetrics::default();
+        all_direct.direct_bytes = u64::MAX;
+        assert_eq!(all_direct.relay_ratio_bps(), 0);
+    }
+
     #[test]
     fn usage_counters_saturate_rather_than_wrapping() {
         let mut usage = RelayUsageMetrics::default();
