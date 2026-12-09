@@ -894,6 +894,57 @@ mod transport_security_tests {
     }
 
     #[test]
+    fn host_refuses_signed_key_claiming_another_enrolled_device_id() {
+        use crate::trusted_device_store::{PersistedDeviceStatus, TrustedDeviceRecord};
+
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[17_u8; 32]);
+        let mut store = TrustedDeviceStore::new();
+        store
+            .add(TrustedDeviceRecord {
+                device_id: "trusted-device".to_owned(),
+                display_name: "Trusted Device".to_owned(),
+                public_key: signing_key.verifying_key().to_bytes(),
+                enrolled_at_epoch_secs: 1,
+                trust_expires_at_epoch_secs: 2_000,
+                managed: true,
+                revoked: false,
+                status: PersistedDeviceStatus::Online,
+            })
+            .expect("enrolled key");
+        let mut transport = LoopbackTransport::default();
+        transport
+            .send(
+                &SessionAuthWireMessage::Hello {
+                    device_id: "spoofed-device".to_owned(),
+                    peer_tenant: "tenant-a".to_owned(),
+                }
+                .to_bytes()
+                .unwrap(),
+            )
+            .unwrap();
+        transport
+            .send(
+                &SessionAuthWireMessage::Proof {
+                    public_key: signing_key.verifying_key().to_bytes(),
+                    signature: [0_u8; 64],
+                }
+                .to_bytes()
+                .unwrap(),
+            )
+            .unwrap();
+        let mut adapter = TransportSessionAdapter::new(transport, "tenant-a");
+        assert_eq!(
+            host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000),
+            Err(TransportSessionError::PeerIdentityMismatch)
+        );
+        assert_eq!(adapter.session().state(), SessionState::Closed);
+        assert_eq!(
+            adapter.transport_mut().send(b"retry"),
+            Err(TransportError::Closed)
+        );
+    }
+
+    #[test]
     fn host_password_proof_cannot_swap_hello_client_or_local_host_identity() {
         for (claimed_host, claimed_client) in
             [("wrong-host", "device-a"), ("host-a", "other-client")]
