@@ -346,7 +346,11 @@ pub fn host_negotiate_and_authenticate_session_with_password<T: Transport>(
     now_epoch_secs: u64,
 ) -> Result<TrustedDeviceRecord, TransportSessionError> {
     let result = host_authenticate_with_password_inner(
-        adapter, store, local_device_id, password_mgr, now_epoch_secs,
+        adapter,
+        store,
+        local_device_id,
+        password_mgr,
+        now_epoch_secs,
     );
     if result.is_err() {
         adapter.close();
@@ -362,9 +366,12 @@ fn host_authenticate_with_password_inner<T: Transport>(
     mut password_mgr: Option<&mut crate::password_auth::SessionPasswordManager>,
     now_epoch_secs: u64,
 ) -> Result<TrustedDeviceRecord, TransportSessionError> {
-    let raw = adapter.transport_mut().receive_bounded(MAX_AUTH_WIRE_BYTES)?.ok_or_else(|| {
-        TransportSessionError::Protocol("connection closed before hello".to_owned())
-    })?;
+    let raw = adapter
+        .transport_mut()
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
+        .ok_or_else(|| {
+            TransportSessionError::Protocol("connection closed before hello".to_owned())
+        })?;
 
     let hello = SessionAuthWireMessage::from_bytes(&raw)?;
     let (device_id, peer_tenant) = match hello {
@@ -391,9 +398,12 @@ fn host_authenticate_with_password_inner<T: Transport>(
     let challenge_msg = SessionAuthWireMessage::Challenge { nonce };
     adapter.transport_mut().send(&challenge_msg.to_bytes()?)?;
 
-    let raw_proof = adapter.transport_mut().receive_bounded(MAX_AUTH_WIRE_BYTES)?.ok_or_else(|| {
-        TransportSessionError::Protocol("connection closed before proof".to_owned())
-    })?;
+    let raw_proof = adapter
+        .transport_mut()
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
+        .ok_or_else(|| {
+            TransportSessionError::Protocol("connection closed before proof".to_owned())
+        })?;
 
     let proof_msg = SessionAuthWireMessage::from_bytes(&raw_proof)?;
     match proof_msg {
@@ -648,9 +658,11 @@ pub fn peer_negotiate_and_authenticate_with_password<T: Transport>(
     };
     transport.send(&proof_msg.to_bytes()?)?;
 
-    let raw_response = transport.receive_bounded(MAX_AUTH_WIRE_BYTES)?.ok_or_else(|| {
-        TransportSessionError::Protocol("no response received after proof".to_owned())
-    })?;
+    let raw_response = transport
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
+        .ok_or_else(|| {
+            TransportSessionError::Protocol("no response received after proof".to_owned())
+        })?;
 
     match SessionAuthWireMessage::from_bytes(&raw_response)? {
         SessionAuthWireMessage::Success { device_id } => Ok(device_id),
@@ -689,11 +701,17 @@ mod transport_security_tests {
     #[test]
     fn malformed_hello_closes_private_transport_and_session() {
         let mut adapter = TransportSessionAdapter::new(LoopbackTransport::default(), "tenant-a");
-        adapter.transport_mut().send(b"{").expect("inject malformed hello");
+        adapter
+            .transport_mut()
+            .send(b"{")
+            .expect("inject malformed hello");
         let store = TrustedDeviceStore::new();
         assert!(host_negotiate_and_authenticate_session(&mut adapter, &store, 100).is_err());
         assert_eq!(adapter.session().state(), SessionState::Closed);
-        assert_eq!(adapter.transport_mut().send(b"later"), Err(TransportError::Closed));
+        assert_eq!(
+            adapter.transport_mut().send(b"later"),
+            Err(TransportError::Closed)
+        );
     }
 
     #[test]
