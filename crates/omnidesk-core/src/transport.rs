@@ -390,7 +390,10 @@ mod tests {
         let mut transport = LoopbackTransport::default();
         let max_frame = vec![42_u8; MAX_FRAME_BYTES];
         let too_large = vec![1_u8; MAX_FRAME_BYTES + 1];
-        assert_eq!(transport.send(&too_large), Err(TransportError::PayloadTooLarge));
+        assert_eq!(
+            transport.send(&too_large),
+            Err(TransportError::PayloadTooLarge)
+        );
         assert_eq!(transport.queued_bytes, 0);
         transport.send(&max_frame).expect("first frame");
         transport.send(&max_frame).expect("second frame");
@@ -400,7 +403,9 @@ mod tests {
             transport.receive().unwrap().as_ref().map(Vec::len),
             Some(MAX_FRAME_BYTES)
         );
-        transport.send(b"x").expect("capacity recovered after dequeue");
+        transport
+            .send(b"x")
+            .expect("capacity recovered after dequeue");
         assert_eq!(transport.queued_bytes, MAX_FRAME_BYTES + 1);
         transport.close();
         assert_eq!(transport.queued_bytes, 0);
