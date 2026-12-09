@@ -6,6 +6,7 @@ use std::{
 };
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOOPBACK_QUEUED_BYTES: usize = 2 * MAX_FRAME_BYTES;
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Opt-in attended auth-only host decision has a strictly bounded 30-second
 /// visible consent window plus up to five seconds for wire scheduling.
@@ -60,6 +61,7 @@ pub trait Transport {
 #[derive(Debug, Default)]
 pub struct LoopbackTransport {
     queue: VecDeque<Vec<u8>>,
+    queued_bytes: usize,
     closed: bool,
 }
 
@@ -75,8 +77,17 @@ impl Transport for LoopbackTransport {
         if payload.is_empty() {
             return Err(TransportError::EmptyPayload);
         }
+        if payload.len() > MAX_FRAME_BYTES
+            || self
+                .queued_bytes
+                .checked_add(payload.len())
+                .is_none_or(|sum| sum > MAX_LOOPBACK_QUEUED_BYTES)
+        {
+            return Err(TransportError::PayloadTooLarge);
+        }
 
         self.queue.push_back(payload.to_vec());
+        self.queued_bytes += payload.len();
         Ok(())
     }
 
@@ -85,11 +96,16 @@ impl Transport for LoopbackTransport {
             return Err(TransportError::Closed);
         }
 
-        Ok(self.queue.pop_front())
+        let payload = self.queue.pop_front();
+        if let Some(ref frame) = payload {
+            self.queued_bytes -= frame.len();
+        }
+        Ok(payload)
     }
 
     fn close(&mut self) {
         self.queue.clear();
+        self.queued_bytes = 0;
         self.closed = true;
     }
 }
@@ -367,6 +383,28 @@ mod tests {
         assert_eq!(transport.receive().expect("receive"), Some(b"one".to_vec()));
         assert_eq!(transport.receive().expect("receive"), Some(b"two".to_vec()));
         assert_eq!(transport.receive().expect("receive"), None);
+    }
+
+    #[test]
+    fn loopback_enforces_frame_and_cumulative_memory_budget() {
+        let mut transport = LoopbackTransport::default();
+        let max_frame = vec![42_u8; MAX_FRAME_BYTES];
+        let too_large = vec![1_u8; MAX_FRAME_BYTES + 1];
+        assert_eq!(transport.send(&too_large), Err(TransportError::PayloadTooLarge));
+        assert_eq!(transport.queued_bytes, 0);
+        transport.send(&max_frame).expect("first frame");
+        transport.send(&max_frame).expect("second frame");
+        assert_eq!(transport.queued_bytes, MAX_LOOPBACK_QUEUED_BYTES);
+        assert_eq!(transport.send(b"x"), Err(TransportError::PayloadTooLarge));
+        assert_eq!(
+            transport.receive().unwrap().as_ref().map(Vec::len),
+            Some(MAX_FRAME_BYTES)
+        );
+        transport.send(b"x").expect("capacity recovered after dequeue");
+        assert_eq!(transport.queued_bytes, MAX_FRAME_BYTES + 1);
+        transport.close();
+        assert_eq!(transport.queued_bytes, 0);
+        assert_eq!(transport.receive(), Err(TransportError::Closed));
     }
 
     #[test]
