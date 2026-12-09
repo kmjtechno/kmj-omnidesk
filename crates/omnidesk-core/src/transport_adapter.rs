@@ -886,23 +886,30 @@ mod transport_security_tests {
 
     #[test]
     fn host_password_proof_cannot_swap_hello_client_or_local_host_identity() {
-        for (claimed_host, claimed_client) in [
-            ("wrong-host", "device-a"),
-            ("host-a", "other-client"),
-        ] {
+        for (claimed_host, claimed_client) in
+            [("wrong-host", "device-a"), ("host-a", "other-client")]
+        {
             let mut transport = TestSecureLoopback::default();
             transport
-                .send(&SessionAuthWireMessage::Hello {
-                    device_id: "device-a".to_owned(),
-                    peer_tenant: "tenant-a".to_owned(),
-                }.to_bytes().unwrap())
+                .send(
+                    &SessionAuthWireMessage::Hello {
+                        device_id: "device-a".to_owned(),
+                        peer_tenant: "tenant-a".to_owned(),
+                    }
+                    .to_bytes()
+                    .unwrap(),
+                )
                 .unwrap();
             transport
-                .send(&SessionAuthWireMessage::PasswordProof {
-                    host_id: claimed_host.to_owned(),
-                    client_id: claimed_client.to_owned(),
-                    proof: [0_u8; 32],
-                }.to_bytes().unwrap())
+                .send(
+                    &SessionAuthWireMessage::PasswordProof {
+                        host_id: claimed_host.to_owned(),
+                        client_id: claimed_client.to_owned(),
+                        proof: [0_u8; 32],
+                    }
+                    .to_bytes()
+                    .unwrap(),
+                )
                 .unwrap();
             let mut adapter = TransportSessionAdapter::new(transport, "tenant-a");
             assert_eq!(
@@ -916,7 +923,10 @@ mod transport_security_tests {
                 Err(TransportSessionError::PeerIdentityMismatch)
             );
             assert_eq!(adapter.session().state(), SessionState::Closed);
-            assert_eq!(adapter.transport_mut().send(b"retry"), Err(TransportError::Closed));
+            assert_eq!(
+                adapter.transport_mut().send(b"retry"),
+                Err(TransportError::Closed)
+            );
         }
     }
 
