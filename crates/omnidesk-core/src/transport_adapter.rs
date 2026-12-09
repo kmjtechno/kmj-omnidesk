@@ -40,6 +40,9 @@ impl fmt::Display for TransportSessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(err) => write!(f, "transport error: {err:?}"),
+            Self::Session(SessionError::CrossTenantMismatch { .. }) => {
+                write!(f, "session error: cross-tenant boundary violation")
+            }
             Self::Session(err) => write!(f, "session error: {err:?}"),
             Self::Auth(err) => write!(f, "authentication error: {err:?}"),
             Self::UntrustedPeer => write!(f, "peer public key is not enrolled in trusted store"),
@@ -51,12 +54,10 @@ impl fmt::Display for TransportSessionError {
             }
             Self::PeerRevoked => write!(f, "peer trust record has been revoked"),
             Self::TrustExpired => write!(f, "peer trust has expired"),
-            Self::TenantMismatch { expected, received } => {
-                write!(
-                    f,
-                    "cross-tenant boundary violation: expected '{expected}', received '{received}'"
-                )
-            }
+            // This error is sent over the pre-authentication wire as Reject.
+            // Never reflect the owner's tenant ID (or attacker-supplied tenant)
+            // to an unauthenticated peer.
+            Self::TenantMismatch { .. } => write!(f, "cross-tenant boundary violation"),
             Self::UnverifiedControlBlocked => {
                 write!(
                     f,
@@ -496,5 +497,27 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
         _ => Err(TransportSessionError::Protocol(
             "unexpected response".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn tenant_rejection_text_never_discloses_private_tenant_values() {
+        let mismatch = TransportSessionError::TenantMismatch {
+            expected: "owner-private-tenant".to_owned(),
+            received: "untrusted-peer-tenant".to_owned(),
+        };
+        assert_eq!(mismatch.to_string(), "cross-tenant boundary violation");
+        let session_mismatch = TransportSessionError::Session(SessionError::CrossTenantMismatch {
+            expected: "owner-private-tenant".to_owned(),
+            received: "untrusted-peer-tenant".to_owned(),
+        });
+        assert_eq!(
+            session_mismatch.to_string(),
+            "session error: cross-tenant boundary violation"
+        );
     }
 }
