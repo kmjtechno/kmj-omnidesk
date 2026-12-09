@@ -953,16 +953,37 @@ impl LicensingManager {
     ///
     /// Returns `MissingActiveLease` if no lease is cached, or clock rollback / revocation error.
     pub fn handle_server_failure(
-        &self,
+        &mut self,
         now: u64,
-        _reason: ServerFailureReason,
+        reason: ServerFailureReason,
     ) -> Result<LicenseState, LicensingClientError> {
         let lease = self
             .active_lease
-            .as_ref()
+            .as_mut()
             .ok_or(LicensingClientError::MissingActiveLease)?;
 
         let state = lease.evaluate_state(now)?;
+        // Only a transport outage or HTTP 5xx is eligible for offline grace.
+        // Explicit 4xx denials, unexpected HTTP responses and malformed bodies
+        // are not connectivity failures; persist a signed-renewal requirement.
+        match reason {
+            ServerFailureReason::HttpError(code) if !(500..600).contains(&code) => {
+                lease.require_signed_renewal();
+                return Err(LicensingClientError::ServerRejected {
+                    error: format!("HTTP_{code}"),
+                    request_id: String::new(),
+                    message: None,
+                });
+            }
+            ServerFailureReason::MalformedResponse => {
+                lease.require_signed_renewal();
+                return Err(LicensingClientError::InvalidResponseFormat(
+                    "malformed licensing server response",
+                ));
+            }
+            ServerFailureReason::HttpError(_) | ServerFailureReason::NetworkUnreachable
+            | ServerFailureReason::Timeout => {}
+        }
         match state {
             LicenseState::Active | LicenseState::RenewalDue => Ok(state),
             LicenseState::Grace => Ok(LicenseState::Grace),
@@ -1854,6 +1875,44 @@ mod tests {
 
         // Sessions blocked when grace expired
         assert!(mgr.check_session_allowed(grace_exp + 1, 0).is_err());
+    }
+
+    #[test]
+    fn http_auth_denial_and_malformed_response_never_become_offline_grace() {
+        let (mut manager, _) = activated_manager_for_platform_status();
+        assert_eq!(
+            manager.handle_server_failure(1_001_000, ServerFailureReason::HttpError(403)),
+            Err(LicensingClientError::ServerRejected {
+                error: "HTTP_403".to_owned(),
+                request_id: String::new(),
+                message: None,
+            })
+        );
+        assert_eq!(
+            manager.evaluate_state(1_001_100).unwrap(),
+            LicenseState::Restricted
+        );
+        assert_eq!(
+            manager
+                .handle_server_failure(1_001_200, ServerFailureReason::HttpError(503))
+                .unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(manager.check_session_allowed(1_001_200, 0).is_err());
+
+        let (mut malformed_manager, _) = activated_manager_for_platform_status();
+        assert_eq!(
+            malformed_manager
+                .handle_server_failure(1_001_000, ServerFailureReason::MalformedResponse),
+            Err(LicensingClientError::InvalidResponseFormat(
+                "malformed licensing server response"
+            ))
+        );
+        assert_eq!(
+            malformed_manager.evaluate_state(1_001_100).unwrap(),
+            LicenseState::Restricted
+        );
+        assert!(malformed_manager.check_session_allowed(1_001_100, 0).is_err());
     }
 
     #[test]
