@@ -546,6 +546,28 @@ impl LicensingManager {
 
         let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)?;
 
+        // Reusing an activation response must not reset a cached lease's
+        // replay counter, trusted server clock, or explicit revocation. A
+        // distinct signed activation may replace a revoked device binding,
+        // but a stale response for the *same* activation never may.
+        let prior_trusted_time = self
+            .active_lease
+            .as_ref()
+            .map_or(0, |lease| lease.last_trusted_server_time);
+        if now < prior_trusted_time || resp.server_time < prior_trusted_time {
+            return Err(LicensingClientError::ClockRollback {
+                now: now.min(resp.server_time),
+                last_trusted_server_time: prior_trusted_time,
+            });
+        }
+        let (previous_sequence, previous_revocation) = self
+            .active_lease
+            .as_ref()
+            .filter(|lease| lease.activation_id == resp.activation_id)
+            .map_or((0, RevocationState::Clear), |lease| {
+                (lease.last_accepted_sequence, lease.known_revocation)
+            });
+
         let binding = DeviceBinding {
             activation_id: &resp.activation_id,
             device_public_key_fingerprint: self.identity.fingerprint(),
@@ -558,8 +580,8 @@ impl LicensingManager {
 
         let context = VerificationContext {
             binding,
-            last_accepted_sequence: 0,
-            revocation: RevocationState::Clear,
+            last_accepted_sequence: previous_sequence,
+            revocation: previous_revocation,
             clock: LocalLicenseClock {
                 now,
                 last_trusted_server_time: resp.server_time,
@@ -1300,6 +1322,140 @@ mod tests {
             .expect("renewal succeeds");
         assert_eq!(new_state, LicenseState::Active);
         assert_eq!(mgr.active_lease().unwrap().last_accepted_sequence, 2);
+    }
+
+    #[test]
+    fn activation_replay_cannot_reset_cached_sequence_or_restriction() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let restricted = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "RESTRICTED",
+            "reason_codes": ["LICENSE_INACTIVE"],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert_eq!(
+            manager
+                .process_status_response(restricted.to_string().as_bytes(), 1_001_000)
+                .unwrap(),
+            LicenseState::Restricted
+        );
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            1,
+            1_000_000,
+            1_000_000,
+            1_003_600,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let replay = serde_json::to_vec(&ActivationResponse {
+            activation_id,
+            signed_entitlement: token,
+            lease_expires_at: 1_003_600,
+            server_time: 1_001_100,
+            key_set_version: "keys-v1".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(
+            manager.process_activation_response(&replay, 1_001_100),
+            Err(LicensingClientError::Verification(
+                LicenseError::ReplayOrStaleSequence
+            ))
+        );
+        assert_eq!(manager.active_lease().unwrap().last_accepted_sequence, 1);
+        assert_eq!(manager.evaluate_state(1_001_100).unwrap(), LicenseState::Restricted);
+        assert!(manager.check_session_allowed(1_001_100, 0).is_err());
+    }
+
+    #[test]
+    fn revoked_activation_cannot_reenter_with_new_same_binding_token() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let revoked = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "REVOKED",
+            "reason_codes": ["ACTIVATION_REVOKED"],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        assert!(matches!(
+            manager.process_status_response(revoked.to_string().as_bytes(), 1_001_000),
+            Err(LicensingClientError::Revoked { .. })
+        ));
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            2,
+            1_001_100,
+            1_001_100,
+            1_007_200,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let replay = serde_json::to_vec(&ActivationResponse {
+            activation_id,
+            signed_entitlement: token,
+            lease_expires_at: 1_007_200,
+            server_time: 1_001_100,
+            key_set_version: "keys-v1".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(
+            manager.process_activation_response(&replay, 1_001_150),
+            Err(LicensingClientError::Verification(LicenseError::Revoked))
+        );
+        assert!(manager.check_session_allowed(1_001_150, 0).is_err());
+    }
+
+    #[test]
+    fn activation_response_cannot_roll_back_prior_trusted_server_clock() {
+        let (mut manager, activation_id) = activated_manager_for_platform_status();
+        let current = serde_json::json!({
+            "activation_id": activation_id,
+            "state": "ACTIVE",
+            "reason_codes": [],
+            "current_sequence": 1,
+            "server_time": 1_001_000
+        });
+        manager
+            .process_status_response(current.to_string().as_bytes(), 1_001_000)
+            .unwrap();
+        let token = make_signed_entitlement_token(
+            &test_server_signer(),
+            &activation_id,
+            manager.device_fingerprint(),
+            manager.installation_id(),
+            2,
+            1_001_100,
+            1_001_100,
+            1_007_200,
+            1_086_400,
+            vec!["remote.interactive".to_owned()],
+            Some(2),
+        );
+        let stale_time = serde_json::to_vec(&ActivationResponse {
+            activation_id,
+            signed_entitlement: token,
+            lease_expires_at: 1_007_200,
+            server_time: 999_999,
+            key_set_version: "keys-v1".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(
+            manager.process_activation_response(&stale_time, 1_001_150),
+            Err(LicensingClientError::ClockRollback {
+                now: 999_999,
+                last_trusted_server_time: 1_001_000,
+            })
+        );
+        assert_eq!(manager.active_lease().unwrap().last_trusted_server_time, 1_001_000);
     }
 
     #[test]
