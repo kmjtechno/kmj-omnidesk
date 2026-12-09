@@ -330,7 +330,9 @@ mod tests {
     fn session_restart_clears_pending_frames_and_static_suppression() {
         let mut queue = BoundedFrameQueue::new(2).expect("queue");
         let first = frame(1);
-        queue.push(first.clone()).expect("enqueue before disconnect");
+        queue
+            .push(first.clone())
+            .expect("enqueue before disconnect");
         assert_eq!(queue.len(), 1);
         queue.clear();
         assert_eq!(queue.queued_bytes(), 0);
