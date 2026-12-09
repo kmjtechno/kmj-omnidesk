@@ -326,7 +326,14 @@ impl SessionAuthWireMessage {
     ///
     /// Returns [`TransportSessionError::Protocol`] on serialization failure.
     pub fn to_bytes(&self) -> Result<Vec<u8>, TransportSessionError> {
-        serde_json::to_vec(self).map_err(|e| TransportSessionError::Protocol(e.to_string()))
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| TransportSessionError::Protocol(e.to_string()))?;
+        if bytes.len() > MAX_AUTH_WIRE_BYTES {
+            return Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Deserializes auth wire message from JSON bytes.
@@ -477,7 +484,29 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     device_id: &str,
     tenant: &str,
 ) -> Result<String, TransportSessionError> {
+    let result = peer_negotiate_and_authenticate_session_inner(
+        transport, signing_key, device_id, tenant,
+    );
+    if result.is_err() {
+        transport.close();
+    }
+    result
+}
+
+fn peer_negotiate_and_authenticate_session_inner<T: Transport>(
+    transport: &mut T,
+    signing_key: &ed25519_dalek::SigningKey,
+    device_id: &str,
+    tenant: &str,
+) -> Result<String, TransportSessionError> {
     use ed25519_dalek::Signer;
+    // Never sign or transmit a claimed device identity with an unset tenant.
+    PeerIdentity::new(device_id).map_err(TransportSessionError::Session)?;
+    if tenant.trim().is_empty() {
+        return Err(TransportSessionError::Protocol(
+            "tenant identifier is required".to_owned(),
+        ));
+    }
     let hello = SessionAuthWireMessage::Hello {
         device_id: device_id.to_owned(),
         peer_tenant: tenant.to_owned(),
@@ -502,6 +531,9 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
         }
     };
 
+    if nonce == [0_u8; 32] {
+        return Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce));
+    }
     let public_key = signing_key.verifying_key().to_bytes();
     let auth_msg = peer_auth_message(&public_key, &nonce);
     let signature = signing_key.sign(&auth_msg).to_bytes();
@@ -517,7 +549,10 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
         .ok_or_else(|| TransportSessionError::Protocol("no auth response received".to_owned()))?;
 
     match SessionAuthWireMessage::from_bytes(&raw_response)? {
-        SessionAuthWireMessage::Success { device_id } => Ok(device_id),
+        SessionAuthWireMessage::Success {
+            device_id: confirmed_id,
+        } if confirmed_id == device_id => Ok(confirmed_id),
+        SessionAuthWireMessage::Success { .. } => Err(TransportSessionError::PeerIdentityMismatch),
         SessionAuthWireMessage::Reject { reason } => Err(TransportSessionError::Protocol(format!(
             "auth rejected by host: {reason}"
         ))),
@@ -576,6 +611,124 @@ mod diagnostic_tests {
         assert_eq!(
             adapter.transport_mut().send(b"late"),
             Err(TransportError::Closed)
+        );
+    }
+
+    #[derive(Debug)]
+    struct ScriptedAuthTransport {
+        incoming: std::collections::VecDeque<Vec<u8>>,
+        outgoing: Vec<Vec<u8>>,
+        closed: bool,
+    }
+
+    impl ScriptedAuthTransport {
+        fn new(messages: Vec<SessionAuthWireMessage>) -> Self {
+            Self {
+                incoming: messages
+                    .into_iter()
+                    .map(|message| message.to_bytes().expect("bounded fixture"))
+                    .collect(),
+                outgoing: Vec::new(),
+                closed: false,
+            }
+        }
+    }
+
+    impl Transport for ScriptedAuthTransport {
+        fn path_kind(&self) -> PathKind {
+            PathKind::Loopback
+        }
+
+        fn send(&mut self, payload: &[u8]) -> Result<(), TransportError> {
+            if self.closed {
+                return Err(TransportError::Closed);
+            }
+            self.outgoing.push(payload.to_vec());
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+            if self.closed {
+                return Err(TransportError::Closed);
+            }
+            Ok(self.incoming.pop_front())
+        }
+
+        fn close(&mut self) {
+            self.closed = true;
+            self.incoming.clear();
+        }
+    }
+
+    #[test]
+    fn peer_rejects_wrong_success_identity_and_closes_transport() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[37_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![
+            SessionAuthWireMessage::Challenge { nonce: [17_u8; 32] },
+            SessionAuthWireMessage::Success {
+                device_id: "another-device".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(
+                &mut transport,
+                &key,
+                "my-device",
+                "tenant-a",
+            ),
+            Err(TransportSessionError::PeerIdentityMismatch)
+        );
+        assert!(transport.closed);
+        assert_eq!(transport.outgoing.len(), 2);
+    }
+
+    #[test]
+    fn peer_refuses_zero_nonce_before_producing_signature() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[38_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![
+            SessionAuthWireMessage::Challenge { nonce: [0_u8; 32] },
+        ]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(
+                &mut transport,
+                &key,
+                "my-device",
+                "tenant-a",
+            ),
+            Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce))
+        );
+        assert_eq!(transport.outgoing.len(), 1);
+        assert!(transport.closed);
+    }
+
+    #[test]
+    fn peer_rejects_unset_tenant_without_sending_hello() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[39_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![]);
+        assert!(matches!(
+            peer_negotiate_and_authenticate_session(
+                &mut transport,
+                &key,
+                "my-device",
+                "   ",
+            ),
+            Err(TransportSessionError::Protocol(_))
+        ));
+        assert!(transport.outgoing.is_empty());
+        assert!(transport.closed);
+    }
+
+    #[test]
+    fn outgoing_auth_messages_have_the_same_size_cap_as_incoming() {
+        let oversized = SessionAuthWireMessage::Hello {
+            device_id: "device".to_owned(),
+            peer_tenant: "x".repeat(MAX_AUTH_WIRE_BYTES),
+        };
+        assert_eq!(
+            oversized.to_bytes(),
+            Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ))
         );
     }
 
