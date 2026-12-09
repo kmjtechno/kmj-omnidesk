@@ -219,6 +219,12 @@ impl BoundedFrameQueue {
         self.queued_bytes
     }
 
+    /// Drop every queued frame when a session disconnects or changes peer.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.queued_bytes = 0;
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.frames.len()
@@ -244,6 +250,11 @@ pub struct StaticFrameSuppressor {
 }
 
 impl StaticFrameSuppressor {
+    /// After reconnect or monitor switch, the first frame is always required.
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+
     pub fn should_send(&mut self, frame: &Frame) -> bool {
         if self.previous.as_ref().is_some_and(|previous| {
             previous.width == frame.width()
@@ -313,6 +324,24 @@ mod tests {
             Frame::new_bgra(2, 2, 8, vec![0; 15]),
             Err(FrameError::SizeMismatch)
         );
+    }
+
+    #[test]
+    fn session_restart_clears_pending_frames_and_static_suppression() {
+        let mut queue = BoundedFrameQueue::new(2).expect("queue");
+        let first = frame(1);
+        queue.push(first.clone()).expect("enqueue before disconnect");
+        assert_eq!(queue.len(), 1);
+        queue.clear();
+        assert_eq!(queue.queued_bytes(), 0);
+        assert!(queue.is_empty());
+        queue.push(first.clone()).expect("fresh session queue");
+
+        let mut suppressor = StaticFrameSuppressor::default();
+        assert!(suppressor.should_send(&first));
+        assert!(!suppressor.should_send(&first));
+        suppressor.reset();
+        assert!(suppressor.should_send(&first));
     }
 
     #[test]
