@@ -537,7 +537,10 @@ mod diagnostic_tests {
             crate::transport::LoopbackTransport::default(),
             "tenant-one",
         );
-        adapter.transport_mut().send(b"{").expect("inject malformed hello");
+        adapter
+            .transport_mut()
+            .send(b"{")
+            .expect("inject malformed hello");
         let store = TrustedDeviceStore::new();
         assert!(matches!(
             host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
