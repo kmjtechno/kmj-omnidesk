@@ -42,6 +42,17 @@ pub trait Transport {
     ///
     /// Returns an error when the transport is closed or an invalid frame/I/O failure occurs.
     fn receive(&mut self) -> Result<Option<Vec<u8>>, TransportError>;
+    /// Receive one frame under a narrower, caller-owned pre-authentication cap.
+    /// TCP implementations reject the length prefix before allocating payloads.
+    ///
+    /// # Errors
+    /// Returns PayloadTooLarge for frames above the caller's explicit bound.
+    fn receive_bounded(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, TransportError> {
+        match self.receive()? {
+            Some(payload) if payload.len() > max_bytes => Err(TransportError::PayloadTooLarge),
+            other => Ok(other),
+        }
+    }
     /// Closes the transport and discards any queued local payloads.
     fn close(&mut self);
 }
@@ -163,6 +174,32 @@ impl TcpLanTransport {
             Ok(())
         }
     }
+
+    fn read_frame(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, TransportError> {
+        self.ensure_open()?;
+        let mut header = [0_u8; 4];
+        if let Err(error) = self.stream.read_exact(&mut header) {
+            if error.kind() == ErrorKind::UnexpectedEof {
+                self.closed = true;
+                return Err(TransportError::Closed);
+            }
+            return Err(io_error(&error));
+        }
+        let length = usize::try_from(u32::from_be_bytes(header))
+            .map_err(|_| TransportError::PayloadTooLarge)?;
+        if length == 0 {
+            return Err(TransportError::EmptyPayload);
+        }
+        // Reject untrusted length prefixes BEFORE allocating or reading body.
+        if length > max_bytes.min(MAX_FRAME_BYTES) {
+            return Err(TransportError::PayloadTooLarge);
+        }
+        let mut payload = vec![0_u8; length];
+        self.stream
+            .read_exact(&mut payload)
+            .map_err(|error| io_error(&error))?;
+        Ok(Some(payload))
+    }
 }
 
 impl Transport for TcpLanTransport {
@@ -191,31 +228,11 @@ impl Transport for TcpLanTransport {
     }
 
     fn receive(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
-        self.ensure_open()?;
+        self.read_frame(MAX_FRAME_BYTES)
+    }
 
-        let mut header = [0_u8; 4];
-        if let Err(error) = self.stream.read_exact(&mut header) {
-            if error.kind() == ErrorKind::UnexpectedEof {
-                self.closed = true;
-                return Err(TransportError::Closed);
-            }
-            return Err(io_error(&error));
-        }
-
-        let length = usize::try_from(u32::from_be_bytes(header))
-            .map_err(|_| TransportError::PayloadTooLarge)?;
-        if length == 0 {
-            return Err(TransportError::EmptyPayload);
-        }
-        if length > MAX_FRAME_BYTES {
-            return Err(TransportError::PayloadTooLarge);
-        }
-
-        let mut payload = vec![0_u8; length];
-        self.stream
-            .read_exact(&mut payload)
-            .map_err(|error| io_error(&error))?;
-        Ok(Some(payload))
+    fn receive_bounded(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, TransportError> {
+        self.read_frame(max_bytes)
     }
 
     fn close(&mut self) {
@@ -302,6 +319,13 @@ impl Transport for HostTransport {
         match self {
             Self::Tcp(t) => t.receive(),
             Self::Loopback(t) => t.receive(),
+        }
+    }
+
+    fn receive_bounded(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, TransportError> {
+        match self {
+            Self::Tcp(t) => t.receive_bounded(max_bytes),
+            Self::Loopback(t) => t.receive_bounded(max_bytes),
         }
     }
 
@@ -424,6 +448,25 @@ mod tests {
                 .expect("restored read timeout"),
             Some(TCP_IO_TIMEOUT)
         );
+    }
+
+    #[test]
+    fn tcp_pre_auth_rejects_oversized_length_before_payload_allocation() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind pre-auth listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept pre-auth client");
+            let mut transport = TcpLanTransport::from_stream(stream).expect("server transport");
+            assert_eq!(
+                transport.receive_bounded(4096),
+                Err(TransportError::PayloadTooLarge)
+            );
+        });
+        let mut client = TcpStream::connect(address).expect("connect pre-auth client");
+        client
+            .write_all(&8192_u32.to_be_bytes())
+            .expect("write oversized length prefix only");
+        server.join().expect("early rejection without body read");
     }
 
     #[test]
