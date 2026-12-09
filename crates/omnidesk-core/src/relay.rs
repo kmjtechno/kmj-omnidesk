@@ -385,7 +385,9 @@ pub const fn validate_frame(
     if frame.ciphertext.is_empty() {
         return Err(RelayError::EmptyPayload);
     }
-    if frame.ciphertext.len() > policy.max_frame_bytes.min(MAX_RELAY_FRAME_BYTES) {
+    if frame.ciphertext.len() > policy.max_frame_bytes
+        || frame.ciphertext.len() > MAX_RELAY_FRAME_BYTES
+    {
         return Err(RelayError::FrameTooLarge);
     }
     Ok(())
