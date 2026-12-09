@@ -27,6 +27,7 @@ pub mod metrics;
 pub mod nat_traversal;
 pub mod password_auth;
 pub mod pipeline;
+pub mod platform_relay_settings;
 pub mod product_shell;
 pub mod reconnect;
 pub mod relay;
