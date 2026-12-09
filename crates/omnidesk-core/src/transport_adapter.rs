@@ -353,12 +353,24 @@ impl SessionAuthWireMessage {
 /// 5. Strictly authenticates via `adapter.authenticate_peer(public_key, nonce, signature, &peer_tenant, store, now_epoch_secs)`.
 /// 6. Sends `Success { device_id }` and returns the verified [`TrustedDeviceRecord`].
 ///
-/// On any failure, transmits `Reject { reason }`, closes the session, and fails closed.
+/// Any failed handshake closes the session. Verified proof refusals also send a bounded Reject.
 ///
 /// # Errors
 ///
 /// Returns [`TransportSessionError`] if negotiation, authentication, or transport fails.
 pub fn host_negotiate_and_authenticate_session<T: Transport>(
+    adapter: &mut TransportSessionAdapter<T>,
+    store: &TrustedDeviceStore,
+    now_epoch_secs: u64,
+) -> Result<TrustedDeviceRecord, TransportSessionError> {
+    let result = host_negotiate_and_authenticate_session_inner(adapter, store, now_epoch_secs);
+    if result.is_err() {
+        adapter.close();
+    }
+    result
+}
+
+fn host_negotiate_and_authenticate_session_inner<T: Transport>(
     adapter: &mut TransportSessionAdapter<T>,
     store: &TrustedDeviceStore,
     now_epoch_secs: u64,
@@ -518,6 +530,51 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn malformed_hello_closes_adapter_and_prevents_transport_reuse() {
+        let mut adapter = TransportSessionAdapter::new(
+            crate::transport::LoopbackTransport::default(),
+            "tenant-one",
+        );
+        adapter.transport_mut().send(b"{").expect("inject malformed hello");
+        let store = TrustedDeviceStore::new();
+        assert!(matches!(
+            host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
+            Err(TransportSessionError::Protocol(_))
+        ));
+        assert_eq!(adapter.session().state(), SessionState::Closed);
+        assert_eq!(
+            adapter.transport_mut().send(b"late"),
+            Err(TransportError::Closed)
+        );
+    }
+
+    #[test]
+    fn missing_peer_proof_closes_negotiating_adapter() {
+        let mut adapter = TransportSessionAdapter::new(
+            crate::transport::LoopbackTransport::default(),
+            "tenant-one",
+        );
+        let hello = SessionAuthWireMessage::Hello {
+            device_id: "device-a".to_owned(),
+            peer_tenant: "tenant-one".to_owned(),
+        };
+        adapter
+            .transport_mut()
+            .send(&hello.to_bytes().expect("valid hello"))
+            .expect("inject hello");
+        let store = TrustedDeviceStore::new();
+        assert!(matches!(
+            host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
+            Err(TransportSessionError::Protocol(_))
+        ));
+        assert_eq!(adapter.session().state(), SessionState::Closed);
+        assert_eq!(
+            adapter.transport_mut().send(b"late"),
+            Err(TransportError::Closed)
+        );
+    }
 
     #[test]
     fn authentication_wire_parser_rejects_large_payloads_before_json() {
