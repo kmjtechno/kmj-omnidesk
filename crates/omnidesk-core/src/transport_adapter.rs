@@ -30,6 +30,7 @@ pub enum TransportSessionError {
     Session(SessionError),
     Auth(AuthenticationError),
     UntrustedPeer,
+    PeerIdentityMismatch,
     PeerRevoked,
     TrustExpired,
     TenantMismatch { expected: String, received: String },
@@ -47,6 +48,10 @@ impl fmt::Display for TransportSessionError {
             Self::Session(err) => write!(f, "session error: {err:?}"),
             Self::Auth(err) => write!(f, "authentication error: {err:?}"),
             Self::UntrustedPeer => write!(f, "peer public key is not enrolled in trusted store"),
+            Self::PeerIdentityMismatch => write!(
+                f,
+                "claimed peer device ID does not match the verified trusted public key"
+            ),
             Self::PeerRevoked => write!(f, "peer trust record has been revoked"),
             Self::TrustExpired => write!(f, "peer trust has expired"),
             Self::TenantMismatch { .. } => write!(f, "cross-tenant boundary violation"),
@@ -553,7 +558,28 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     device_id: &str,
     tenant: &str,
 ) -> Result<String, TransportSessionError> {
+    let result =
+        peer_negotiate_and_authenticate_session_inner(transport, signing_key, device_id, tenant);
+    if result.is_err() {
+        transport.close();
+    }
+    result
+}
+
+fn peer_negotiate_and_authenticate_session_inner<T: Transport>(
+    transport: &mut T,
+    signing_key: &ed25519_dalek::SigningKey,
+    device_id: &str,
+    tenant: &str,
+) -> Result<String, TransportSessionError> {
     use ed25519_dalek::Signer;
+    // Never sign or transmit a claimed device identity with an unset tenant.
+    PeerIdentity::new(device_id).map_err(TransportSessionError::Session)?;
+    if tenant.trim().is_empty() {
+        return Err(TransportSessionError::Protocol(
+            "tenant identifier is required".to_owned(),
+        ));
+    }
     let hello = SessionAuthWireMessage::Hello {
         device_id: device_id.to_owned(),
         peer_tenant: tenant.to_owned(),
@@ -578,6 +604,9 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
         }
     };
 
+    if nonce == [0_u8; 32] {
+        return Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce));
+    }
     let public_key = signing_key.verifying_key().to_bytes();
     let auth_msg = peer_auth_message(&public_key, &nonce);
     let signature = signing_key.sign(&auth_msg).to_bytes();
@@ -593,7 +622,10 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
         .ok_or_else(|| TransportSessionError::Protocol("no auth response received".to_owned()))?;
 
     match SessionAuthWireMessage::from_bytes(&raw_response)? {
-        SessionAuthWireMessage::Success { device_id } => Ok(device_id),
+        SessionAuthWireMessage::Success {
+            device_id: confirmed_id,
+        } if confirmed_id == device_id => Ok(confirmed_id),
+        SessionAuthWireMessage::Success { .. } => Err(TransportSessionError::PeerIdentityMismatch),
         SessionAuthWireMessage::Reject { reason } => Err(TransportSessionError::Protocol(format!(
             "auth rejected by host: {reason}"
         ))),
@@ -712,6 +744,61 @@ mod transport_security_tests {
             adapter.transport_mut().send(b"later"),
             Err(TransportError::Closed)
         );
+    }
+
+    #[test]
+    fn peer_rejects_zero_nonce_and_closes_before_signing() {
+        let mut transport = LoopbackTransport::default();
+        let challenge = SessionAuthWireMessage::Challenge { nonce: [0_u8; 32] };
+        transport
+            .send(&challenge.to_bytes().expect("challenge bytes"))
+            .expect("inject challenge");
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(
+                &mut transport,
+                &signer,
+                "device-a",
+                "tenant-a",
+            ),
+            Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce))
+        );
+        assert_eq!(transport.send(b"retry"), Err(TransportError::Closed));
+    }
+
+    #[test]
+    fn peer_rejects_mismatched_host_confirmation_identity() {
+        let mut transport = LoopbackTransport::default();
+        transport
+            .send(&SessionAuthWireMessage::Challenge { nonce: [7_u8; 32] }.to_bytes().unwrap())
+            .unwrap();
+        transport
+            .send(&SessionAuthWireMessage::Success { device_id: "different".to_owned() }.to_bytes().unwrap())
+            .unwrap();
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(
+                &mut transport,
+                &signer,
+                "device-a",
+                "tenant-a",
+            ),
+            Err(TransportSessionError::PeerIdentityMismatch)
+        );
+        assert_eq!(transport.send(b"retry"), Err(TransportError::Closed));
+    }
+
+    #[test]
+    fn peer_refuses_missing_tenant_before_transmitting_hello() {
+        let mut transport = LoopbackTransport::default();
+        let signer = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
+        assert!(peer_negotiate_and_authenticate_session(
+            &mut transport,
+            &signer,
+            "device-a",
+            " ",
+        ).is_err());
+        assert_eq!(transport.receive(), Err(TransportError::Closed));
     }
 
     #[test]
