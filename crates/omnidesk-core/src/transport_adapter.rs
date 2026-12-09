@@ -653,6 +653,25 @@ pub fn peer_negotiate_and_authenticate_with_password<T: Transport>(
     password: &str,
     tenant: &str,
 ) -> Result<String, TransportSessionError> {
+    let result = peer_password_auth_inner(transport, client_id, host_id, password, tenant);
+    if result.is_err() {
+        transport.close();
+    }
+    result
+}
+
+fn peer_password_auth_inner<T: Transport>(
+    transport: &mut T,
+    client_id: &str,
+    host_id: &str,
+    password: &str,
+    tenant: &str,
+) -> Result<String, TransportSessionError> {
+    if client_id.trim().is_empty() || host_id.trim().is_empty() || tenant.trim().is_empty() {
+        return Err(TransportSessionError::Protocol(
+            "host, client and tenant identities are required".to_owned(),
+        ));
+    }
     // Do not even transmit Hello or a password proof over a channel that has
     // not independently authenticated the peer and established encryption.
     if !transport.is_peer_authenticated_and_encrypted() {
@@ -682,6 +701,9 @@ pub fn peer_negotiate_and_authenticate_with_password<T: Transport>(
         }
     };
 
+    if nonce == [0_u8; 32] {
+        return Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce));
+    }
     let proof = crate::password_auth::compute_password_proof(password, host_id, client_id, &nonce);
     let proof_msg = SessionAuthWireMessage::PasswordProof {
         host_id: host_id.to_owned(),
@@ -697,7 +719,8 @@ pub fn peer_negotiate_and_authenticate_with_password<T: Transport>(
         })?;
 
     match SessionAuthWireMessage::from_bytes(&raw_response)? {
-        SessionAuthWireMessage::Success { device_id } => Ok(device_id),
+        SessionAuthWireMessage::Success { device_id } if device_id == host_id => Ok(device_id),
+        SessionAuthWireMessage::Success { .. } => Err(TransportSessionError::PeerIdentityMismatch),
         SessionAuthWireMessage::Reject { reason } => Err(TransportSessionError::Protocol(format!(
             "password authentication rejected: {reason}"
         ))),
@@ -798,6 +821,22 @@ mod transport_security_tests {
             "device-a",
             " ",
         ).is_err());
+        assert_eq!(transport.receive(), Err(TransportError::Closed));
+    }
+
+    #[test]
+    fn password_peer_never_sends_proof_over_raw_tcp_or_loopback() {
+        let mut transport = LoopbackTransport::default();
+        assert_eq!(
+            peer_negotiate_and_authenticate_with_password(
+                &mut transport,
+                "client-a",
+                "host-a",
+                "correct-horse-battery",
+                "tenant-a",
+            ),
+            Err(TransportSessionError::UnverifiedControlBlocked)
+        );
         assert_eq!(transport.receive(), Err(TransportError::Closed));
     }
 
