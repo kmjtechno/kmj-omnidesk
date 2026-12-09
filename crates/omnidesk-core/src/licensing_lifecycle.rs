@@ -519,7 +519,14 @@ impl LicensingManager {
         &mut self,
         response_bytes: &[u8],
     ) -> Result<(), LicensingClientError> {
-        self.require_bounded_mutating_response(response_bytes)?;
+        if response_bytes.len() > MAX_LICENSING_RESPONSE_BYTES {
+            if let Some(lease) = self.active_lease.as_mut() {
+                lease.require_signed_renewal();
+            }
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "licensing response exceeds size limit",
+            ));
+        }
         Ok(())
     }
 
