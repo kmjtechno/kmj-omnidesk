@@ -2343,9 +2343,8 @@ mod tests {
     #[test]
     fn oversized_lifecycle_responses_fail_closed_before_json_allocation() {
         let oversized = vec![b'x'; MAX_LICENSING_RESPONSE_BYTES + 1];
-        let expected = LicensingClientError::InvalidResponseFormat(
-            "licensing response exceeds size limit",
-        );
+        let expected =
+            LicensingClientError::InvalidResponseFormat("licensing response exceeds size limit");
         let (mut status_manager, _) = activated_manager_for_platform_status();
         assert_eq!(
             status_manager
