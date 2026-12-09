@@ -188,16 +188,20 @@ impl TcpLanTransport {
         let length = usize::try_from(u32::from_be_bytes(header))
             .map_err(|_| TransportError::PayloadTooLarge)?;
         if length == 0 {
+            // A malformed frame leaves no safe framing state to resume.
+            self.close();
             return Err(TransportError::EmptyPayload);
         }
         // Reject untrusted length prefixes BEFORE allocating or reading body.
         if length > max_bytes.min(MAX_FRAME_BYTES) {
+            self.close();
             return Err(TransportError::PayloadTooLarge);
         }
         let mut payload = vec![0_u8; length];
-        self.stream
-            .read_exact(&mut payload)
-            .map_err(|error| io_error(&error))?;
+        if let Err(error) = self.stream.read_exact(&mut payload) {
+            self.close();
+            return Err(io_error(&error));
+        }
         Ok(Some(payload))
     }
 }
@@ -461,6 +465,7 @@ mod tests {
                 transport.receive_bounded(4096),
                 Err(TransportError::PayloadTooLarge)
             );
+            assert_eq!(transport.send(b"late"), Err(TransportError::Closed));
         });
         let mut client = TcpStream::connect(address).expect("connect pre-auth client");
         client
