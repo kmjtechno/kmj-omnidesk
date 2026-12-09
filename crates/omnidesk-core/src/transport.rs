@@ -224,13 +224,18 @@ impl Transport for TcpLanTransport {
         }
 
         let length = u32::try_from(payload.len()).map_err(|_| TransportError::PayloadTooLarge)?;
-        self.stream
+        let result = self
+            .stream
             .write_all(&length.to_be_bytes())
-            .map_err(|error| io_error(&error))?;
-        self.stream
-            .write_all(payload)
-            .map_err(|error| io_error(&error))?;
-        self.stream.flush().map_err(|error| io_error(&error))
+            .and_then(|()| self.stream.write_all(payload))
+            .and_then(|()| self.stream.flush());
+        if let Err(error) = result {
+            // A partial length prefix or body must never be followed by another
+            // frame on the same TCP stream; it would desynchronize the peer.
+            self.close();
+            return Err(io_error(&error));
+        }
+        Ok(())
     }
 
     fn receive(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
@@ -409,6 +414,22 @@ mod tests {
         assert_eq!(client.send(b"late"), Err(TransportError::Closed));
 
         server.join().expect("LAN proof server");
+    }
+
+    #[test]
+    fn failed_tcp_frame_write_closes_connection_before_another_send() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind write-failure listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = thread::spawn(move || listener.accept().expect("accept").0);
+        let mut client =
+            TcpLanTransport::connect(address, Duration::from_secs(2)).expect("connect");
+        let _peer = server.join().expect("server accepted");
+        client
+            .stream
+            .shutdown(Shutdown::Write)
+            .expect("simulate local socket write failure");
+        assert!(matches!(client.send(b"partial"), Err(TransportError::Io(_))));
+        assert_eq!(client.send(b"retry"), Err(TransportError::Closed));
     }
 
     #[test]
