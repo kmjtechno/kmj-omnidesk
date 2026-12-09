@@ -20,6 +20,10 @@ use crate::{
     trusted_device_store::{TrustedDeviceRecord, TrustedDeviceStore},
 };
 
+// Auth frames are small JSON control messages, not media payloads. The
+// allocation cap must be applied to the TCP length prefix before body reads.
+const MAX_AUTH_WIRE_BYTES: usize = 4 * 1024;
+
 /// Errors encountered during authenticated transport session lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportSessionError {
@@ -331,6 +335,11 @@ impl SessionAuthWireMessage {
     ///
     /// Returns [`TransportSessionError::Protocol`] on deserialization failure.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TransportSessionError> {
+        if bytes.len() > MAX_AUTH_WIRE_BYTES {
+            return Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ));
+        }
         serde_json::from_slice(bytes).map_err(|e| TransportSessionError::Protocol(e.to_string()))
     }
 }
@@ -354,7 +363,10 @@ pub fn host_negotiate_and_authenticate_session<T: Transport>(
     store: &TrustedDeviceStore,
     now_epoch_secs: u64,
 ) -> Result<TrustedDeviceRecord, TransportSessionError> {
-    let raw = adapter.transport_mut().receive()?.ok_or_else(|| {
+    let raw = adapter
+        .transport_mut()
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
+        .ok_or_else(|| {
         TransportSessionError::Protocol("connection closed before hello".to_owned())
     })?;
 
@@ -383,7 +395,10 @@ pub fn host_negotiate_and_authenticate_session<T: Transport>(
     let challenge_msg = SessionAuthWireMessage::Challenge { nonce };
     adapter.transport_mut().send(&challenge_msg.to_bytes()?)?;
 
-    let raw_proof = adapter.transport_mut().receive()?.ok_or_else(|| {
+    let raw_proof = adapter
+        .transport_mut()
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
+        .ok_or_else(|| {
         TransportSessionError::Protocol("connection closed before proof".to_owned())
     })?;
 
@@ -458,7 +473,7 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     transport.send(&hello.to_bytes()?)?;
 
     let raw_challenge = transport
-        .receive()?
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| TransportSessionError::Protocol("no challenge received".to_owned()))?;
 
     let nonce = match SessionAuthWireMessage::from_bytes(&raw_challenge)? {
@@ -486,7 +501,7 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     transport.send(&proof.to_bytes()?)?;
 
     let raw_response = transport
-        .receive()?
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| TransportSessionError::Protocol("no auth response received".to_owned()))?;
 
     match SessionAuthWireMessage::from_bytes(&raw_response)? {
@@ -503,6 +518,17 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
 #[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn authentication_wire_parser_rejects_large_payloads_before_json() {
+        let untrusted = vec![b' '; MAX_AUTH_WIRE_BYTES + 1];
+        assert_eq!(
+            SessionAuthWireMessage::from_bytes(&untrusted),
+            Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ))
+        );
+    }
 
     #[test]
     fn tenant_rejection_text_never_discloses_private_tenant_values() {
