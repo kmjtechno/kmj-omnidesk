@@ -981,7 +981,8 @@ impl LicensingManager {
                     "malformed licensing server response",
                 ));
             }
-            ServerFailureReason::HttpError(_) | ServerFailureReason::NetworkUnreachable
+            ServerFailureReason::HttpError(_)
+            | ServerFailureReason::NetworkUnreachable
             | ServerFailureReason::Timeout => {}
         }
         match state {
@@ -1912,7 +1913,11 @@ mod tests {
             malformed_manager.evaluate_state(1_001_100).unwrap(),
             LicenseState::Restricted
         );
-        assert!(malformed_manager.check_session_allowed(1_001_100, 0).is_err());
+        assert!(
+            malformed_manager
+                .check_session_allowed(1_001_100, 0)
+                .is_err()
+        );
     }
 
     #[test]
