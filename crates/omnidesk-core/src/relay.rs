@@ -251,7 +251,9 @@ pub trait RelayService {
         if authorization == RelayAuthorization::ViewOnlyNoControl {
             return Err(RelayError::AuthorizationDenied);
         }
-
+        // Never delegate resource bounds to a third-party implementation of
+        // forward(). The trait's default authorized boundary must enforce it.
+        validate_frame(&frame, RelaySelectionPolicy::default())?;
         self.forward(frame)?;
         usage.relayed_bytes = usage
             .relayed_bytes
@@ -378,7 +380,7 @@ pub const fn validate_frame(
     if frame.ciphertext.is_empty() {
         return Err(RelayError::EmptyPayload);
     }
-    if frame.ciphertext.len() > policy.max_frame_bytes {
+    if frame.ciphertext.len() > policy.max_frame_bytes.min(MAX_RELAY_FRAME_BYTES) {
         return Err(RelayError::FrameTooLarge);
     }
     Ok(())
@@ -796,6 +798,40 @@ mod tests {
             Err(RelayError::AuthorizationDenied)
         );
         assert_eq!(usage.relayed_bytes(), 0);
+    }
+
+    #[test]
+    fn untrusted_relay_implementation_cannot_forward_oversized_authorized_frames() {
+        struct UncheckedRelay(Cell<usize>);
+        impl RelayService for UncheckedRelay {
+            fn forward(&mut self, _frame: RelayFrame<'_>) -> Result<(), RelayError> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let mut relay = UncheckedRelay(Cell::new(0));
+        let mut usage = RelayUsageMetrics::default();
+        let oversized = vec![7_u8; MAX_RELAY_FRAME_BYTES + 1];
+        let frame = RelayFrame {
+            session_id: [7_u8; 16],
+            ciphertext: &oversized,
+        };
+        assert_eq!(
+            relay.forward_authorized(frame, RelayAuthorization::ControllerAuthorizedViewer, &mut usage),
+            Err(RelayError::FrameTooLarge)
+        );
+        assert_eq!(relay.0.get(), 0);
+        assert_eq!(usage.relayed_bytes(), 0);
+        assert_eq!(
+            validate_frame(
+                &frame,
+                RelaySelectionPolicy {
+                    max_frame_bytes: usize::MAX,
+                    ..RelaySelectionPolicy::default()
+                },
+            ),
+            Err(RelayError::FrameTooLarge)
+        );
     }
 
     #[test]
