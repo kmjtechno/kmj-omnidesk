@@ -515,7 +515,7 @@ impl LicensingManager {
         (request, idempotency_key.to_owned())
     }
 
-    fn require_bounded_mutating_response(
+    const fn require_bounded_mutating_response(
         &mut self,
         response_bytes: &[u8],
     ) -> Result<(), LicensingClientError> {
