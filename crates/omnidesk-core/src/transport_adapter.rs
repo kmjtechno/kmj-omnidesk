@@ -698,7 +698,7 @@ mod diagnostic_tests {
             peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "   ",),
             Err(TransportSessionError::Protocol(_))
         ));
-        assert!(transport.outgoing.is_empty());
+        assert_eq!(transport.outgoing, Vec::<Vec<u8>>::new());
         assert!(transport.closed);
     }
 
