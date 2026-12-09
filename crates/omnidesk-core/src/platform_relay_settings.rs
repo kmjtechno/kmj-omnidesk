@@ -115,8 +115,7 @@ fn is_approved_relay_url(url: &str) -> bool {
     };
     if host.is_empty()
         || host.len() > 253
-        || !(host.ends_with(".kmjtechno.com")
-            || host.ends_with(".kmjtechno-net.workers.dev"))
+        || !(host.ends_with(".kmjtechno.com") || host.ends_with(".kmjtechno-net.workers.dev"))
     {
         return false;
     }
@@ -162,10 +161,7 @@ mod tests {
     fn owner_enabled_kmj_worker_endpoint_permits_relay_fallback_only() {
         let url = "wss://omnidesk-relay-wss-pilot.kmjtechno-net.workers.dev/relay";
         let settings = PlatformRelaySettings::parse(&response(url)).unwrap();
-        assert!(PlatformRelaySettings::parse(&response(
-            "wss://2node.kmjtechno.com/relay"
-        ))
-        .is_ok());
+        assert!(PlatformRelaySettings::parse(&response("wss://2node.kmjtechno.com/relay")).is_ok());
         assert_eq!(settings.relay_url(), Some(url));
         assert!(settings.relay_lite_mode());
         assert!(settings.selection_policy().allow_fallback);
