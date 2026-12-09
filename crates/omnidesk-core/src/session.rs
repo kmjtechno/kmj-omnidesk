@@ -216,7 +216,8 @@ impl Session {
             return Err(SessionError::PeerRevoked);
         }
 
-        if current_epoch_secs > record.trust_expires_at_epoch_secs {
+        // Expiration is an exclusive upper bound, matching the network adapter.
+        if current_epoch_secs >= record.trust_expires_at_epoch_secs {
             return Err(SessionError::TrustExpired);
         }
 
@@ -567,6 +568,23 @@ mod tests {
             .authenticate_with_trusted_store(&proof, &store, 1500)
             .unwrap();
         assert_eq!(session.state(), SessionState::AwaitingAuthorization);
+
+        // Exact expiry is already expired, not a final authorized second.
+        let mut at_expiry = Session::default();
+        at_expiry
+            .begin(PeerIdentity::new("desk-trusted").unwrap(), PROTOCOL_VERSION)
+            .unwrap();
+        assert_eq!(
+            at_expiry.authenticate_with_trusted_store(&proof, &store, 2000),
+            Err(SessionError::TrustExpired)
+        );
+        let mut just_before = Session::default();
+        just_before
+            .begin(PeerIdentity::new("desk-trusted").unwrap(), PROTOCOL_VERSION)
+            .unwrap();
+        just_before
+            .authenticate_with_trusted_store(&proof, &store, 1999)
+            .unwrap();
 
         // 2. Reject if public key is not enrolled
         let other_key = SigningKey::from_bytes(&[0x77_u8; 32]);
