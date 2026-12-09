@@ -793,10 +793,20 @@ mod transport_security_tests {
     fn peer_rejects_mismatched_host_confirmation_identity() {
         let mut transport = LoopbackTransport::default();
         transport
-            .send(&SessionAuthWireMessage::Challenge { nonce: [7_u8; 32] }.to_bytes().unwrap())
+            .send(
+                &SessionAuthWireMessage::Challenge { nonce: [7_u8; 32] }
+                    .to_bytes()
+                    .unwrap(),
+            )
             .unwrap();
         transport
-            .send(&SessionAuthWireMessage::Success { device_id: "different".to_owned() }.to_bytes().unwrap())
+            .send(
+                &SessionAuthWireMessage::Success {
+                    device_id: "different".to_owned(),
+                }
+                .to_bytes()
+                .unwrap(),
+            )
             .unwrap();
         let signer = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
         assert_eq!(
@@ -815,12 +825,10 @@ mod transport_security_tests {
     fn peer_refuses_missing_tenant_before_transmitting_hello() {
         let mut transport = LoopbackTransport::default();
         let signer = ed25519_dalek::SigningKey::from_bytes(&[7_u8; 32]);
-        assert!(peer_negotiate_and_authenticate_session(
-            &mut transport,
-            &signer,
-            "device-a",
-            " ",
-        ).is_err());
+        assert!(
+            peer_negotiate_and_authenticate_session(&mut transport, &signer, "device-a", " ",)
+                .is_err()
+        );
         assert_eq!(transport.receive(), Err(TransportError::Closed));
     }
 
