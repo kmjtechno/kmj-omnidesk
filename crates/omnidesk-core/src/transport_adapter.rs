@@ -961,7 +961,9 @@ mod transport_security_tests {
             .unwrap();
         let nonce = [17_u8; 32];
         let public_key = signing_key.verifying_key().to_bytes();
-        let signature = signing_key.sign(&peer_auth_message(&public_key, &nonce)).to_bytes();
+        let signature = signing_key
+            .sign(&peer_auth_message(&public_key, &nonce))
+            .to_bytes();
         assert_eq!(
             direct.authenticate_peer(public_key, nonce, signature, "tenant-a", &store, 1_000),
             Err(TransportSessionError::PeerIdentityMismatch)
