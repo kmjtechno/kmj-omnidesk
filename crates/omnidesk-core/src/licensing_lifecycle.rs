@@ -515,6 +515,14 @@ impl LicensingManager {
         (request, idempotency_key.to_owned())
     }
 
+    fn require_bounded_mutating_response(
+        &mut self,
+        response_bytes: &[u8],
+    ) -> Result<(), LicensingClientError> {
+        self.require_bounded_mutating_response(response_bytes)?;
+        Ok(())
+    }
+
     /// Processes an activation response, verifying the signed entitlement.
     ///
     /// # Errors
@@ -526,14 +534,7 @@ impl LicensingManager {
         response_bytes: &[u8],
         now: u64,
     ) -> Result<LicenseState, LicensingClientError> {
-        if response_bytes.len() > MAX_LICENSING_RESPONSE_BYTES {
-            if let Some(lease) = self.active_lease.as_mut() {
-                lease.require_signed_renewal();
-            }
-            return Err(LicensingClientError::InvalidResponseFormat(
-                "licensing response exceeds size limit",
-            ));
-        }
+        self.require_bounded_mutating_response(response_bytes)?;
         let verifier = self
             .verifier
             .as_mut()
@@ -722,14 +723,7 @@ impl LicensingManager {
         response_bytes: &[u8],
         now: u64,
     ) -> Result<LicenseState, LicensingClientError> {
-        if response_bytes.len() > MAX_LICENSING_RESPONSE_BYTES {
-            if let Some(lease) = self.active_lease.as_mut() {
-                lease.require_signed_renewal();
-            }
-            return Err(LicensingClientError::InvalidResponseFormat(
-                "licensing response exceeds size limit",
-            ));
-        }
+        self.require_bounded_mutating_response(response_bytes)?;
         let verifier = self
             .verifier
             .as_mut()
