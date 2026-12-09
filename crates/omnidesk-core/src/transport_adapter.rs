@@ -195,7 +195,10 @@ impl<T: Transport> TransportSessionAdapter<T> {
         store: &TrustedDeviceStore,
         now_epoch_secs: u64,
     ) -> Result<TrustedDeviceRecord, TransportSessionError> {
-        if self.local_tenant != peer_tenant {
+        if self.local_tenant.trim().is_empty()
+            || peer_tenant.trim().is_empty()
+            || self.local_tenant != peer_tenant
+        {
             return Err(TransportSessionError::TenantMismatch {
                 expected: self.local_tenant.clone(),
                 received: peer_tenant.to_owned(),
