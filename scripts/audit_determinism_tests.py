@@ -93,7 +93,7 @@ MUTATIONS: list[Mutation] = [
     Mutation(
         "relay session minutes drop the round-up ceiling",
         "crates/omnidesk-core/src/relay.rs",
-        "        if self.relay_session_seconds % 60 == 0 {",
+        "        if self.relay_session_seconds.is_multiple_of(60) {",
         "        if true {",
         "relay::tests",
     ),
