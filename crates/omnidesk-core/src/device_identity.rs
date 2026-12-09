@@ -419,7 +419,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("hex length must be even".to_owned());
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
