@@ -25,11 +25,17 @@ pub const DEFAULT_CHALLENGE_LIFETIME_SECS: u64 = 300;
 /// Default trust validity granted upon successful enrollment (30 days).
 pub const DEFAULT_TRUST_DURATION_SECS: u64 = 30 * 86400;
 
+/// Hard maximum of pending challenges retained in one tracker.
+pub const MAX_PENDING_ENROLLMENT_CHALLENGES: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnrollmentError {
     ZeroNonce,
     NonceMismatch,
     ChallengeExpired { expired_at: u64, now: u64 },
+    ChallengeNotYetValid { issued_at: u64, now: u64 },
+    ChallengeAlreadyIssued,
+    ChallengeCapacityExceeded,
     ChallengeAlreadyConsumed,
     TimestampInFuture { request_time: u64, max_allowed: u64 },
     TimestampTooOld { request_time: u64, min_allowed: u64 },
@@ -45,6 +51,18 @@ impl std::fmt::Display for EnrollmentError {
             Self::NonceMismatch => write!(f, "request nonce does not match issued challenge"),
             Self::ChallengeExpired { expired_at, now } => {
                 write!(f, "challenge expired at {expired_at} (current time {now})")
+            }
+            Self::ChallengeNotYetValid { issued_at, now } => {
+                write!(f, "challenge starts at {issued_at} (current time {now})")
+            }
+            Self::ChallengeAlreadyIssued => {
+                write!(
+                    f,
+                    "enrollment nonce was already issued and cannot be reissued"
+                )
+            }
+            Self::ChallengeCapacityExceeded => {
+                write!(f, "too many pending enrollment challenges")
             }
             Self::ChallengeAlreadyConsumed => {
                 write!(
@@ -216,6 +234,14 @@ pub fn verify_enrollment(
         return Err(EnrollmentError::NonceMismatch);
     }
 
+    // Refuse future-issued challenges, including on clock rollback.
+    // The helper's is_valid_at() check must be enforced at verification too.
+    if now_epoch_secs < challenge.issued_at_epoch_secs {
+        return Err(EnrollmentError::ChallengeNotYetValid {
+            issued_at: challenge.issued_at_epoch_secs,
+            now: now_epoch_secs,
+        });
+    }
     if now_epoch_secs > challenge.expires_at_epoch_secs {
         return Err(EnrollmentError::ChallengeExpired {
             expired_at: challenge.expires_at_epoch_secs,
@@ -307,6 +333,17 @@ impl ChallengeTracker {
         if challenge.is_all_zero_nonce() {
             return Err(EnrollmentError::ZeroNonce);
         }
+        // Anonymous challenge requests must not accumulate unbounded memory.
+        // Expired entries are reclaimed before capacity admission.
+        self.prune_expired(now_epoch_secs);
+        // Reissuing an active nonce must never replace its original issue or
+        // expiry bounds. In particular it must not extend an old signed proof.
+        if self.challenges.contains_key(&nonce) {
+            return Err(EnrollmentError::ChallengeAlreadyIssued);
+        }
+        if self.challenges.len() >= MAX_PENDING_ENROLLMENT_CHALLENGES {
+            return Err(EnrollmentError::ChallengeCapacityExceeded);
+        }
         self.challenges.insert(nonce, challenge);
         Ok(challenge)
     }
@@ -324,11 +361,20 @@ impl ChallengeTracker {
         nonce: &[u8; 32],
         now_epoch_secs: u64,
     ) -> Result<EnrollmentChallenge, EnrollmentError> {
-        let challenge = self
+        let challenge = *self
             .challenges
-            .remove(nonce)
+            .get(nonce)
             .ok_or(EnrollmentError::ChallengeAlreadyConsumed)?;
 
+        // Clock rollback must neither authorize an unissued challenge nor
+        // destroy a still-valid challenge that can be used after time recovers.
+        if now_epoch_secs < challenge.issued_at_epoch_secs {
+            return Err(EnrollmentError::ChallengeNotYetValid {
+                issued_at: challenge.issued_at_epoch_secs,
+                now: now_epoch_secs,
+            });
+        }
+        self.challenges.remove(nonce);
         if now_epoch_secs > challenge.expires_at_epoch_secs {
             return Err(EnrollmentError::ChallengeExpired {
                 expired_at: challenge.expires_at_epoch_secs,
@@ -451,9 +497,13 @@ impl EnrollmentCoordinator {
     pub const fn is_challenge_active(&self, now_epoch_secs: u64) -> bool {
         match self.stage {
             EnrollmentStage::ChallengeIssued {
+                issued_at_epoch_secs,
                 expires_at_epoch_secs,
-                ..
-            } => now_epoch_secs <= expires_at_epoch_secs && self.active_nonce.is_some(),
+            } => {
+                now_epoch_secs >= issued_at_epoch_secs
+                    && now_epoch_secs <= expires_at_epoch_secs
+                    && self.active_nonce.is_some()
+            }
             _ => false,
         }
     }
@@ -486,7 +536,12 @@ impl EnrollmentCoordinator {
         lifetime_secs: u64,
     ) -> Result<EnrollmentChallenge, EnrollmentError> {
         let challenge = self.tracker.issue(nonce, now_epoch_secs, lifetime_secs)?;
-        self.active_nonce = Some(nonce);
+        // A coordinator exposes one active challenge. Withdrawing the old
+        // nonce after successful admission prevents repeated pairing requests
+        // from leaving signed challenges reachable in the tracker.
+        if let Some(previous) = self.active_nonce.replace(nonce) {
+            self.tracker.challenges.remove(&previous);
+        }
         self.stage = EnrollmentStage::ChallengeIssued {
             issued_at_epoch_secs: now_epoch_secs,
             expires_at_epoch_secs: now_epoch_secs.saturating_add(lifetime_secs),
@@ -522,6 +577,12 @@ impl EnrollmentCoordinator {
         {
             Ok(rec) => rec,
             Err(err) => {
+                // A local clock rollback must not burn the original challenge:
+                // it remains available for a retry after the clock recovers.
+                if matches!(err, EnrollmentError::ChallengeNotYetValid { .. }) {
+                    self.last_error = Some(err.to_string());
+                    return Err(err);
+                }
                 self.stage = EnrollmentStage::Failed;
                 self.last_error = Some(err.to_string());
                 self.active_nonce = None;
@@ -815,6 +876,75 @@ mod tests {
     }
 
     #[test]
+    fn future_issued_challenge_is_not_accepted_or_consumed_before_issue_time() {
+        let now = 1_000_000;
+        let issued_at = now + 120;
+        let (signing, public_key) = test_keys(21);
+        let challenge = sample_challenge(issued_at);
+        let request = sample_signed_request(&signing, public_key, &challenge, issued_at);
+        let not_yet_valid = EnrollmentError::ChallengeNotYetValid { issued_at, now };
+
+        assert_eq!(
+            verify_enrollment(&challenge, &request, now),
+            Err(not_yet_valid.clone())
+        );
+        let mut tracker = ChallengeTracker::new();
+        tracker
+            .issue(challenge.nonce, issued_at, DEFAULT_CHALLENGE_LIFETIME_SECS)
+            .unwrap();
+        assert_eq!(
+            tracker.consume(&challenge.nonce, now),
+            Err(not_yet_valid.clone())
+        );
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(
+            verify_and_consume_enrollment(&mut tracker, &request, now),
+            Err(not_yet_valid)
+        );
+        assert_eq!(tracker.len(), 1);
+        assert!(verify_and_consume_enrollment(&mut tracker, &request, issued_at).is_ok());
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn clock_rollback_does_not_destroy_enrollment_coordinator_challenge() {
+        let issued_at = 1_000_120;
+        let before_issue = issued_at - 120;
+        let nonce = [0xa1_u8; 32];
+        let (signing, public_key) = test_keys(22);
+        let mut coordinator = EnrollmentCoordinator::new();
+        let challenge = coordinator
+            .create_challenge_with_nonce(nonce, issued_at, 300)
+            .unwrap();
+        let request = sample_signed_request(&signing, public_key, &challenge, issued_at);
+        let mut store = TrustedDeviceStore::new();
+
+        assert!(!coordinator.is_challenge_active(before_issue));
+        assert_eq!(
+            coordinator.complete_enrollment(&request, &mut store, None, before_issue),
+            Err(EnrollmentError::ChallengeNotYetValid {
+                issued_at,
+                now: before_issue
+            })
+        );
+        assert_eq!(coordinator.active_nonce(), Some(&nonce));
+        assert_eq!(
+            coordinator.stage(),
+            EnrollmentStage::ChallengeIssued {
+                issued_at_epoch_secs: issued_at,
+                expires_at_epoch_secs: issued_at + 300,
+            }
+        );
+        assert!(coordinator.is_challenge_active(issued_at));
+        assert!(
+            coordinator
+                .complete_enrollment(&request, &mut store, None, issued_at)
+                .is_ok()
+        );
+        assert_eq!(coordinator.active_nonce(), None);
+    }
+
+    #[test]
     fn expired_challenge_fails_closed() {
         let (signing, public_key) = test_keys(12);
         let now = 1_000_000;
@@ -941,6 +1071,73 @@ mod tests {
             tracker.consume(&nonce, now + 10),
             Err(EnrollmentError::ChallengeAlreadyConsumed)
         );
+    }
+
+    #[test]
+    fn challenge_tracker_rejects_reissued_nonce_without_extending_its_expiry() {
+        let mut tracker = ChallengeTracker::new();
+        let now = 1_000_000;
+        let nonce = [0xb2_u8; 32];
+        let original = tracker.issue(nonce, now, 30).unwrap();
+
+        assert_eq!(
+            tracker.issue(nonce, now + 10, 300),
+            Err(EnrollmentError::ChallengeAlreadyIssued)
+        );
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.consume(&nonce, now + 20), Ok(original));
+
+        // Once consumed, the same active entry cannot be replayed.
+        assert_eq!(
+            tracker.consume(&nonce, now + 20),
+            Err(EnrollmentError::ChallengeAlreadyConsumed)
+        );
+    }
+
+    #[test]
+    fn pending_enrollment_challenges_have_a_hard_capacity_and_expire() {
+        let mut tracker = ChallengeTracker::new();
+        let now = 1_000_000;
+        for i in 1..=MAX_PENDING_ENROLLMENT_CHALLENGES {
+            let byte = u8::try_from(i).expect("bounded tracker capacity fits a byte");
+            tracker.issue([byte; 32], now, 30).unwrap();
+        }
+        assert_eq!(tracker.len(), MAX_PENDING_ENROLLMENT_CHALLENGES);
+        let extra = [0xef_u8; 32];
+        assert_eq!(
+            tracker.issue(extra, now, 30),
+            Err(EnrollmentError::ChallengeCapacityExceeded)
+        );
+        assert_eq!(tracker.len(), MAX_PENDING_ENROLLMENT_CHALLENGES);
+
+        // Admitting after expiry prunes old entries before checking the limit.
+        tracker.issue(extra, now + 31, 30).unwrap();
+        assert_eq!(tracker.len(), 1);
+        assert!(tracker.consume(&extra, now + 31).is_ok());
+    }
+
+    #[test]
+    fn coordinator_reissuing_challenge_withdraws_previous_nonce() {
+        let mut coordinator = EnrollmentCoordinator::new();
+        let now = 1_000_000;
+        let previous = [0xc1_u8; 32];
+        let current = [0xc2_u8; 32];
+        coordinator
+            .create_challenge_with_nonce(previous, now, 300)
+            .unwrap();
+        coordinator
+            .create_challenge_with_nonce(current, now + 1, 300)
+            .unwrap();
+
+        assert_eq!(coordinator.active_nonce(), Some(&current));
+        assert_eq!(coordinator.tracker.len(), 1);
+        assert_eq!(
+            coordinator.tracker.consume(&previous, now + 2),
+            Err(EnrollmentError::ChallengeAlreadyConsumed)
+        );
+        assert!(coordinator.is_challenge_active(now + 2));
+        coordinator.cancel();
+        assert!(coordinator.tracker.is_empty());
     }
 
     #[test]

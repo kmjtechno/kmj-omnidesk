@@ -100,7 +100,7 @@ impl PeerIdentity {
     /// Supports diagnosis without exposing the identity, which is what
     /// `log_scrubber::PeerSummary` records.
     #[must_use]
-    pub fn byte_len(&self) -> usize {
+    pub const fn byte_len(&self) -> usize {
         self.0.len()
     }
 }
@@ -216,7 +216,8 @@ impl Session {
             return Err(SessionError::PeerRevoked);
         }
 
-        if current_epoch_secs > record.trust_expires_at_epoch_secs {
+        // Expiration is an exclusive upper bound, matching the network adapter.
+        if current_epoch_secs >= record.trust_expires_at_epoch_secs {
             return Err(SessionError::TrustExpired);
         }
 
@@ -239,7 +240,12 @@ impl Session {
         expected_tenant: &str,
         peer_tenant: &str,
     ) -> Result<(), SessionError> {
-        if expected_tenant != peer_tenant {
+        // An unset tenant is not a valid equality proof, even if both peers
+        // happen to supply the same empty or whitespace-only identifier.
+        if expected_tenant.trim().is_empty()
+            || peer_tenant.trim().is_empty()
+            || expected_tenant != peer_tenant
+        {
             return Err(SessionError::CrossTenantMismatch {
                 expected: expected_tenant.to_owned(),
                 received: peer_tenant.to_owned(),
@@ -568,6 +574,23 @@ mod tests {
             .unwrap();
         assert_eq!(session.state(), SessionState::AwaitingAuthorization);
 
+        // Exact expiry is already expired, not a final authorized second.
+        let mut at_expiry = Session::default();
+        at_expiry
+            .begin(PeerIdentity::new("desk-trusted").unwrap(), PROTOCOL_VERSION)
+            .unwrap();
+        assert_eq!(
+            at_expiry.authenticate_with_trusted_store(&proof, &store, 2000),
+            Err(SessionError::TrustExpired)
+        );
+        let mut just_before = Session::default();
+        just_before
+            .begin(PeerIdentity::new("desk-trusted").unwrap(), PROTOCOL_VERSION)
+            .unwrap();
+        just_before
+            .authenticate_with_trusted_store(&proof, &store, 1999)
+            .unwrap();
+
         // 2. Reject if public key is not enrolled
         let other_key = SigningKey::from_bytes(&[0x77_u8; 32]);
         let other_pk = other_key.verifying_key().to_bytes();
@@ -603,6 +626,20 @@ mod tests {
         assert_eq!(
             session.enforce_tenant_boundary("tenant-alpha", "tenant-alpha"),
             Ok(())
+        );
+        assert_eq!(
+            session.enforce_tenant_boundary("", ""),
+            Err(SessionError::CrossTenantMismatch {
+                expected: String::new(),
+                received: String::new(),
+            })
+        );
+        assert_eq!(
+            session.enforce_tenant_boundary("  ", "  "),
+            Err(SessionError::CrossTenantMismatch {
+                expected: "  ".to_owned(),
+                received: "  ".to_owned(),
+            })
         );
         assert_eq!(
             session.enforce_tenant_boundary("tenant-alpha", "tenant-bravo"),

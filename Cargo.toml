@@ -11,7 +11,7 @@ members = [
 edition = "2024"
 license = "LicenseRef-KMJ-Proprietary"
 repository = "https://github.com/kmjtechno/kmj-omnidesk"
-rust-version = "1.85"
+rust-version = "1.87"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

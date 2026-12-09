@@ -20,6 +20,10 @@ use crate::{
     trusted_device_store::{TrustedDeviceRecord, TrustedDeviceStore},
 };
 
+// Auth frames are small JSON control messages, not media payloads. The
+// allocation cap must be applied to the TCP length prefix before body reads.
+const MAX_AUTH_WIRE_BYTES: usize = 4 * 1024;
+
 /// Errors encountered during authenticated transport session lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportSessionError {
@@ -40,6 +44,9 @@ impl fmt::Display for TransportSessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(err) => write!(f, "transport error: {err:?}"),
+            Self::Session(SessionError::CrossTenantMismatch { .. }) => {
+                write!(f, "session error: cross-tenant boundary violation")
+            }
             Self::Session(err) => write!(f, "session error: {err:?}"),
             Self::Auth(err) => write!(f, "authentication error: {err:?}"),
             Self::UntrustedPeer => write!(f, "peer public key is not enrolled in trusted store"),
@@ -51,12 +58,10 @@ impl fmt::Display for TransportSessionError {
             }
             Self::PeerRevoked => write!(f, "peer trust record has been revoked"),
             Self::TrustExpired => write!(f, "peer trust has expired"),
-            Self::TenantMismatch { expected, received } => {
-                write!(
-                    f,
-                    "cross-tenant boundary violation: expected '{expected}', received '{received}'"
-                )
-            }
+            // This error is sent over the pre-authentication wire as Reject.
+            // Never reflect the owner's tenant ID (or attacker-supplied tenant)
+            // to an unauthenticated peer.
+            Self::TenantMismatch { .. } => write!(f, "cross-tenant boundary violation"),
             Self::UnverifiedControlBlocked => {
                 write!(
                     f,
@@ -195,7 +200,10 @@ impl<T: Transport> TransportSessionAdapter<T> {
         store: &TrustedDeviceStore,
         now_epoch_secs: u64,
     ) -> Result<TrustedDeviceRecord, TransportSessionError> {
-        if self.local_tenant != peer_tenant {
+        if self.local_tenant.trim().is_empty()
+            || peer_tenant.trim().is_empty()
+            || self.local_tenant != peer_tenant
+        {
             return Err(TransportSessionError::TenantMismatch {
                 expected: self.local_tenant.clone(),
                 received: peer_tenant.to_owned(),
@@ -318,7 +326,14 @@ impl SessionAuthWireMessage {
     ///
     /// Returns [`TransportSessionError::Protocol`] on serialization failure.
     pub fn to_bytes(&self) -> Result<Vec<u8>, TransportSessionError> {
-        serde_json::to_vec(self).map_err(|e| TransportSessionError::Protocol(e.to_string()))
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| TransportSessionError::Protocol(e.to_string()))?;
+        if bytes.len() > MAX_AUTH_WIRE_BYTES {
+            return Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Deserializes auth wire message from JSON bytes.
@@ -327,6 +342,11 @@ impl SessionAuthWireMessage {
     ///
     /// Returns [`TransportSessionError::Protocol`] on deserialization failure.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TransportSessionError> {
+        if bytes.len() > MAX_AUTH_WIRE_BYTES {
+            return Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ));
+        }
         serde_json::from_slice(bytes).map_err(|e| TransportSessionError::Protocol(e.to_string()))
     }
 }
@@ -340,7 +360,7 @@ impl SessionAuthWireMessage {
 /// 5. Strictly authenticates via `adapter.authenticate_peer(public_key, nonce, signature, &peer_tenant, store, now_epoch_secs)`.
 /// 6. Sends `Success { device_id }` and returns the verified [`TrustedDeviceRecord`].
 ///
-/// On any failure, transmits `Reject { reason }`, closes the session, and fails closed.
+/// Any failed handshake closes the session. Verified proof refusals also send a bounded Reject.
 ///
 /// # Errors
 ///
@@ -350,9 +370,24 @@ pub fn host_negotiate_and_authenticate_session<T: Transport>(
     store: &TrustedDeviceStore,
     now_epoch_secs: u64,
 ) -> Result<TrustedDeviceRecord, TransportSessionError> {
-    let raw = adapter.transport_mut().receive()?.ok_or_else(|| {
-        TransportSessionError::Protocol("connection closed before hello".to_owned())
-    })?;
+    let result = host_negotiate_and_authenticate_session_inner(adapter, store, now_epoch_secs);
+    if result.is_err() {
+        adapter.close();
+    }
+    result
+}
+
+fn host_negotiate_and_authenticate_session_inner<T: Transport>(
+    adapter: &mut TransportSessionAdapter<T>,
+    store: &TrustedDeviceStore,
+    now_epoch_secs: u64,
+) -> Result<TrustedDeviceRecord, TransportSessionError> {
+    let raw = adapter
+        .transport_mut()
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
+        .ok_or_else(|| {
+            TransportSessionError::Protocol("connection closed before hello".to_owned())
+        })?;
 
     let hello = SessionAuthWireMessage::from_bytes(&raw)?;
     let (device_id, peer_tenant) = match hello {
@@ -372,6 +407,18 @@ pub fn host_negotiate_and_authenticate_session<T: Transport>(
         }
     };
 
+    // The untrusted Hello must satisfy tenant isolation BEFORE disclosing a
+    // challenge or consuming further CPU. Signature verification independently
+    // repeats the same check at the trusted-store boundary.
+    if adapter.local_tenant.trim().is_empty()
+        || peer_tenant.trim().is_empty()
+        || peer_tenant != adapter.local_tenant
+    {
+        return Err(TransportSessionError::TenantMismatch {
+            expected: adapter.local_tenant.clone(),
+            received: peer_tenant,
+        });
+    }
     let peer_id = PeerIdentity::new(&device_id).map_err(TransportSessionError::Session)?;
     adapter.begin_negotiation(peer_id)?;
 
@@ -379,9 +426,12 @@ pub fn host_negotiate_and_authenticate_session<T: Transport>(
     let challenge_msg = SessionAuthWireMessage::Challenge { nonce };
     adapter.transport_mut().send(&challenge_msg.to_bytes()?)?;
 
-    let raw_proof = adapter.transport_mut().receive()?.ok_or_else(|| {
-        TransportSessionError::Protocol("connection closed before proof".to_owned())
-    })?;
+    let raw_proof = adapter
+        .transport_mut()
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
+        .ok_or_else(|| {
+            TransportSessionError::Protocol("connection closed before proof".to_owned())
+        })?;
 
     let proof_msg = SessionAuthWireMessage::from_bytes(&raw_proof)?;
     let (public_key, signature) = match proof_msg {
@@ -446,7 +496,28 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     device_id: &str,
     tenant: &str,
 ) -> Result<String, TransportSessionError> {
+    let result =
+        peer_negotiate_and_authenticate_session_inner(transport, signing_key, device_id, tenant);
+    if result.is_err() {
+        transport.close();
+    }
+    result
+}
+
+fn peer_negotiate_and_authenticate_session_inner<T: Transport>(
+    transport: &mut T,
+    signing_key: &ed25519_dalek::SigningKey,
+    device_id: &str,
+    tenant: &str,
+) -> Result<String, TransportSessionError> {
     use ed25519_dalek::Signer;
+    // Never sign or transmit a claimed device identity with an unset tenant.
+    PeerIdentity::new(device_id).map_err(TransportSessionError::Session)?;
+    if tenant.trim().is_empty() {
+        return Err(TransportSessionError::Protocol(
+            "tenant identifier is required".to_owned(),
+        ));
+    }
     let hello = SessionAuthWireMessage::Hello {
         device_id: device_id.to_owned(),
         peer_tenant: tenant.to_owned(),
@@ -454,7 +525,7 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     transport.send(&hello.to_bytes()?)?;
 
     let raw_challenge = transport
-        .receive()?
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| TransportSessionError::Protocol("no challenge received".to_owned()))?;
 
     let nonce = match SessionAuthWireMessage::from_bytes(&raw_challenge)? {
@@ -471,6 +542,9 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
         }
     };
 
+    if nonce == [0_u8; 32] {
+        return Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce));
+    }
     let public_key = signing_key.verifying_key().to_bytes();
     let auth_msg = peer_auth_message(&public_key, &nonce);
     let signature = signing_key.sign(&auth_msg).to_bytes();
@@ -482,16 +556,240 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     transport.send(&proof.to_bytes()?)?;
 
     let raw_response = transport
-        .receive()?
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| TransportSessionError::Protocol("no auth response received".to_owned()))?;
 
     match SessionAuthWireMessage::from_bytes(&raw_response)? {
-        SessionAuthWireMessage::Success { device_id } => Ok(device_id),
+        SessionAuthWireMessage::Success {
+            device_id: confirmed_id,
+        } if confirmed_id == device_id => Ok(confirmed_id),
+        SessionAuthWireMessage::Success { .. } => Err(TransportSessionError::PeerIdentityMismatch),
         SessionAuthWireMessage::Reject { reason } => Err(TransportSessionError::Protocol(format!(
             "auth rejected by host: {reason}"
         ))),
         _ => Err(TransportSessionError::Protocol(
             "unexpected response".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_hello_closes_adapter_and_prevents_transport_reuse() {
+        let mut adapter = TransportSessionAdapter::new(
+            crate::transport::LoopbackTransport::default(),
+            "tenant-one",
+        );
+        adapter
+            .transport_mut()
+            .send(b"{")
+            .expect("inject malformed hello");
+        let store = TrustedDeviceStore::new();
+        assert!(matches!(
+            host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
+            Err(TransportSessionError::Protocol(_))
+        ));
+        assert_eq!(adapter.session().state(), SessionState::Closed);
+        assert_eq!(
+            adapter.transport_mut().send(b"late"),
+            Err(TransportError::Closed)
+        );
+    }
+
+    #[test]
+    fn missing_peer_proof_closes_negotiating_adapter() {
+        let mut adapter = TransportSessionAdapter::new(
+            crate::transport::LoopbackTransport::default(),
+            "tenant-one",
+        );
+        let hello = SessionAuthWireMessage::Hello {
+            device_id: "device-a".to_owned(),
+            peer_tenant: "tenant-one".to_owned(),
+        };
+        adapter
+            .transport_mut()
+            .send(&hello.to_bytes().expect("valid hello"))
+            .expect("inject hello");
+        let store = TrustedDeviceStore::new();
+        assert!(matches!(
+            host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
+            Err(TransportSessionError::Protocol(_))
+        ));
+        assert_eq!(adapter.session().state(), SessionState::Closed);
+        assert_eq!(
+            adapter.transport_mut().send(b"late"),
+            Err(TransportError::Closed)
+        );
+    }
+
+    #[derive(Debug)]
+    struct ScriptedAuthTransport {
+        incoming: std::collections::VecDeque<Vec<u8>>,
+        outgoing: Vec<Vec<u8>>,
+        closed: bool,
+    }
+
+    impl ScriptedAuthTransport {
+        fn new(messages: Vec<SessionAuthWireMessage>) -> Self {
+            Self {
+                incoming: messages
+                    .into_iter()
+                    .map(|message| message.to_bytes().expect("bounded fixture"))
+                    .collect(),
+                outgoing: Vec::new(),
+                closed: false,
+            }
+        }
+    }
+
+    impl Transport for ScriptedAuthTransport {
+        fn path_kind(&self) -> PathKind {
+            PathKind::Loopback
+        }
+
+        fn send(&mut self, payload: &[u8]) -> Result<(), TransportError> {
+            if self.closed {
+                return Err(TransportError::Closed);
+            }
+            self.outgoing.push(payload.to_vec());
+            Ok(())
+        }
+
+        fn receive(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+            if self.closed {
+                return Err(TransportError::Closed);
+            }
+            Ok(self.incoming.pop_front())
+        }
+
+        fn close(&mut self) {
+            self.closed = true;
+            self.incoming.clear();
+        }
+    }
+
+    #[test]
+    fn host_rejects_cross_tenant_hello_before_generating_challenge() {
+        let transport = ScriptedAuthTransport::new(vec![SessionAuthWireMessage::Hello {
+            device_id: "device-a".to_owned(),
+            peer_tenant: "tenant-wrong".to_owned(),
+        }]);
+        let mut adapter = TransportSessionAdapter::new(transport, "tenant-approved");
+        let store = TrustedDeviceStore::new();
+        assert!(matches!(
+            host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
+            Err(TransportSessionError::TenantMismatch { .. })
+        ));
+        assert!(adapter.transport().closed);
+        assert_eq!(adapter.transport().outgoing, Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn peer_accepts_matching_success_identity_without_authorizing_control() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[41_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![
+            SessionAuthWireMessage::Challenge { nonce: [17_u8; 32] },
+            SessionAuthWireMessage::Success {
+                device_id: "my-device".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "tenant-a"),
+            Ok("my-device".to_owned())
+        );
+        assert!(!transport.closed);
+        assert_eq!(transport.outgoing.len(), 2);
+        assert!(matches!(
+            SessionAuthWireMessage::from_bytes(&transport.outgoing[1]),
+            Ok(SessionAuthWireMessage::Proof { .. })
+        ));
+    }
+
+    #[test]
+    fn peer_rejects_wrong_success_identity_and_closes_transport() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[37_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![
+            SessionAuthWireMessage::Challenge { nonce: [17_u8; 32] },
+            SessionAuthWireMessage::Success {
+                device_id: "another-device".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "tenant-a",),
+            Err(TransportSessionError::PeerIdentityMismatch)
+        );
+        assert!(transport.closed);
+        assert_eq!(transport.outgoing.len(), 2);
+    }
+
+    #[test]
+    fn peer_refuses_zero_nonce_before_producing_signature() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[38_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![SessionAuthWireMessage::Challenge {
+            nonce: [0_u8; 32],
+        }]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "tenant-a",),
+            Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce))
+        );
+        assert_eq!(transport.outgoing.len(), 1);
+        assert!(transport.closed);
+    }
+
+    #[test]
+    fn peer_rejects_unset_tenant_without_sending_hello() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[39_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![]);
+        assert!(matches!(
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "   ",),
+            Err(TransportSessionError::Protocol(_))
+        ));
+        assert_eq!(transport.outgoing, Vec::<Vec<u8>>::new());
+        assert!(transport.closed);
+    }
+
+    #[test]
+    fn outgoing_auth_messages_have_the_same_size_cap_as_incoming() {
+        let oversized = SessionAuthWireMessage::Hello {
+            device_id: "device".to_owned(),
+            peer_tenant: "x".repeat(MAX_AUTH_WIRE_BYTES),
+        };
+        assert_eq!(
+            oversized.to_bytes(),
+            Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn authentication_wire_parser_rejects_large_payloads_before_json() {
+        let untrusted = vec![b' '; MAX_AUTH_WIRE_BYTES + 1];
+        assert_eq!(
+            SessionAuthWireMessage::from_bytes(&untrusted),
+            Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn tenant_rejection_text_never_discloses_private_tenant_values() {
+        let mismatch = TransportSessionError::TenantMismatch {
+            expected: "owner-private-tenant".to_owned(),
+            received: "untrusted-peer-tenant".to_owned(),
+        };
+        assert_eq!(mismatch.to_string(), "cross-tenant boundary violation");
+        let session_mismatch = TransportSessionError::Session(SessionError::CrossTenantMismatch {
+            expected: "owner-private-tenant".to_owned(),
+            received: "untrusted-peer-tenant".to_owned(),
+        });
+        assert_eq!(
+            session_mismatch.to_string(),
+            "session error: cross-tenant boundary violation"
+        );
     }
 }

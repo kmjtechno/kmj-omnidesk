@@ -252,7 +252,7 @@ impl Ed25519SignatureVerifier {
     }
 
     #[must_use]
-    pub fn key_count(&self) -> usize {
+    pub const fn key_count(&self) -> usize {
         self.keys.len()
     }
 }
