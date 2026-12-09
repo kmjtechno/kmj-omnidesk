@@ -416,6 +416,15 @@ fn host_authenticate_with_password_inner<T: Transport>(
             public_key,
             signature,
         } => {
+            // A valid signature proves key possession, NOT the arbitrary
+            // identity supplied in Hello. Bind the key to the claimed ID
+            // before the session can enter its authenticated state.
+            if store
+                .find_by_public_key(&public_key)
+                .is_some_and(|record| record.device_id != device_id)
+            {
+                return Err(TransportSessionError::PeerIdentityMismatch);
+            }
             match adapter.authenticate_peer(
                 public_key,
                 nonce,
