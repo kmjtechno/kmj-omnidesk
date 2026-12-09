@@ -817,7 +817,11 @@ mod tests {
             ciphertext: &oversized,
         };
         assert_eq!(
-            relay.forward_authorized(frame, RelayAuthorization::ControllerAuthorizedViewer, &mut usage),
+            relay.forward_authorized(
+                frame,
+                RelayAuthorization::ControllerAuthorizedViewer,
+                &mut usage
+            ),
             Err(RelayError::FrameTooLarge)
         );
         assert_eq!(relay.0.get(), 0);
