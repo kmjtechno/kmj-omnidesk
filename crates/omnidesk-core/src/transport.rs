@@ -179,8 +179,10 @@ impl TcpLanTransport {
         self.ensure_open()?;
         let mut header = [0_u8; 4];
         if let Err(error) = self.stream.read_exact(&mut header) {
+            // Even a timeout may have consumed part of this length prefix.
+            // Close instead of attempting to parse a desynchronized stream.
+            self.close();
             if error.kind() == ErrorKind::UnexpectedEof {
-                self.closed = true;
                 return Err(TransportError::Closed);
             }
             return Err(io_error(&error));
@@ -452,6 +454,22 @@ mod tests {
                 .expect("restored read timeout"),
             Some(TCP_IO_TIMEOUT)
         );
+    }
+
+    #[test]
+    fn tcp_partial_length_prefix_disconnects_before_next_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind partial-prefix listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept partial prefix");
+            let mut transport = TcpLanTransport::from_stream(stream).expect("server transport");
+            assert_eq!(transport.receive_bounded(4096), Err(TransportError::Closed));
+            assert_eq!(transport.send(b"later"), Err(TransportError::Closed));
+        });
+        let mut client = TcpStream::connect(addr).expect("connect partial prefix");
+        client.write_all(&[0, 0]).expect("write half header");
+        client.shutdown(Shutdown::Write).expect("close write half");
+        server.join().expect("partial header rejected");
     }
 
     #[test]
