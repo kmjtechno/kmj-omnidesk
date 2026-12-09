@@ -240,7 +240,12 @@ impl Session {
         expected_tenant: &str,
         peer_tenant: &str,
     ) -> Result<(), SessionError> {
-        if expected_tenant != peer_tenant {
+        // An unset tenant is not a valid equality proof, even if both peers
+        // happen to supply the same empty or whitespace-only identifier.
+        if expected_tenant.trim().is_empty()
+            || peer_tenant.trim().is_empty()
+            || expected_tenant != peer_tenant
+        {
             return Err(SessionError::CrossTenantMismatch {
                 expected: expected_tenant.to_owned(),
                 received: peer_tenant.to_owned(),
@@ -621,6 +626,20 @@ mod tests {
         assert_eq!(
             session.enforce_tenant_boundary("tenant-alpha", "tenant-alpha"),
             Ok(())
+        );
+        assert_eq!(
+            session.enforce_tenant_boundary("", ""),
+            Err(SessionError::CrossTenantMismatch {
+                expected: String::new(),
+                received: String::new(),
+            })
+        );
+        assert_eq!(
+            session.enforce_tenant_boundary("  ", "  "),
+            Err(SessionError::CrossTenantMismatch {
+                expected: "  ".to_owned(),
+                received: "  ".to_owned(),
+            })
         );
         assert_eq!(
             session.enforce_tenant_boundary("tenant-alpha", "tenant-bravo"),
