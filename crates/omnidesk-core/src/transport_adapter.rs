@@ -951,6 +951,21 @@ mod transport_security_tests {
             adapter.transport_mut().send(b"retry"),
             Err(TransportError::Closed)
         );
+
+        // The direct adapter API has the same ID/key binding, not only the
+        // host-side wire wrapper. Use a valid signed proof to isolate the ID check.
+        use ed25519_dalek::Signer;
+        let mut direct = TransportSessionAdapter::new(LoopbackTransport::default(), "tenant-a");
+        direct
+            .begin_negotiation(PeerIdentity::new("spoofed-device").unwrap())
+            .unwrap();
+        let nonce = [17_u8; 32];
+        let public_key = signing_key.verifying_key().to_bytes();
+        let signature = signing_key.sign(&peer_auth_message(&public_key, &nonce)).to_bytes();
+        assert_eq!(
+            direct.authenticate_peer(public_key, nonce, signature, "tenant-a", &store, 1_000),
+            Err(TransportSessionError::PeerIdentityMismatch)
+        );
     }
 
     #[test]
