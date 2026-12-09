@@ -274,7 +274,9 @@ pub struct RelaySelectionPolicy {
 impl Default for RelaySelectionPolicy {
     fn default() -> Self {
         Self {
-            allow_fallback: true,
+            // Main Platform defaults to relay disabled. An explicit, owner-
+            // validated configuration must opt this policy into fallback.
+            allow_fallback: false,
             max_frame_bytes: MAX_RELAY_FRAME_BYTES,
         }
     }
@@ -596,8 +598,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_direct_path_falls_back_to_relay() {
-        let policy = RelaySelectionPolicy::default();
+    fn owner_enabled_fallback_can_use_explicit_relay_candidate() {
+        let policy = RelaySelectionPolicy {
+            allow_fallback: true,
+            ..RelaySelectionPolicy::default()
+        };
 
         assert_eq!(
             policy.choose(false, Some(&relay_candidate())),
@@ -616,11 +621,9 @@ mod tests {
     }
 
     #[test]
-    fn fallback_can_be_disabled_explicitly() {
-        let policy = RelaySelectionPolicy {
-            allow_fallback: false,
-            ..RelaySelectionPolicy::default()
-        };
+    fn relay_remains_disabled_until_owner_configuration_enables_it() {
+        let policy = RelaySelectionPolicy::default();
+        assert!(!policy.allow_fallback);
 
         assert_eq!(
             policy.choose(false, Some(&relay_candidate())),
