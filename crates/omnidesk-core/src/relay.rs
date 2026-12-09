@@ -466,17 +466,23 @@ mod tests {
     /// Mutation: `saturating_add` -> `+=`. Fails.
     #[test]
     fn relay_ratio_stays_exact_at_saturating_u64_counter_limits() {
-        let mut all_relayed = RelayUsageMetrics::default();
-        all_relayed.relayed_bytes = u64::MAX;
+        let all_relayed = RelayUsageMetrics {
+            relayed_bytes: u64::MAX,
+            ..RelayUsageMetrics::default()
+        };
         assert_eq!(all_relayed.relay_ratio_bps(), 10_000);
 
-        let mut half_relayed = RelayUsageMetrics::default();
-        half_relayed.relayed_bytes = u64::MAX;
-        half_relayed.direct_bytes = u64::MAX;
+        let half_relayed = RelayUsageMetrics {
+            relayed_bytes: u64::MAX,
+            direct_bytes: u64::MAX,
+            ..RelayUsageMetrics::default()
+        };
         assert_eq!(half_relayed.relay_ratio_bps(), 5_000);
 
-        let mut all_direct = RelayUsageMetrics::default();
-        all_direct.direct_bytes = u64::MAX;
+        let all_direct = RelayUsageMetrics {
+            direct_bytes: u64::MAX,
+            ..RelayUsageMetrics::default()
+        };
         assert_eq!(all_direct.relay_ratio_bps(), 0);
     }
 
