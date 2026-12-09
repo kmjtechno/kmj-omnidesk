@@ -204,6 +204,15 @@ impl<T: Transport> TransportSessionAdapter<T> {
             .find_by_public_key(&public_key)
             .ok_or(TransportSessionError::UntrustedPeer)?;
 
+        // Direct adapter callers must bind the verified public key to the
+        // negotiated peer. The host wire helper enforces the same invariant.
+        if self
+            .session
+            .peer()
+            .is_some_and(|peer| peer.as_str() != record.device_id)
+        {
+            return Err(TransportSessionError::PeerIdentityMismatch);
+        }
         if record.revoked {
             return Err(TransportSessionError::PeerRevoked);
         }
