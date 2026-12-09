@@ -105,6 +105,7 @@ pub struct RelayUsageMetrics {
     relayed_bytes: u64,
     direct_bytes: u64,
     relay_session_seconds: u64,
+    relay_billed_minutes: u64,
     relay_sessions: u32,
     direct_sessions: u32,
 }
@@ -120,6 +121,17 @@ impl RelayUsageMetrics {
         self.relay_session_seconds = self
             .relay_session_seconds
             .saturating_add(duration.as_secs());
+        // Each session is individually rounded up; aggregating seconds first
+        // silently undercounts two short sessions and sub-second traffic.
+        let whole_minutes = duration.as_secs() / 60;
+        let billed = if !duration.as_secs().is_multiple_of(60)
+            || duration.subsec_nanos() != 0
+        {
+            whole_minutes.saturating_add(1)
+        } else {
+            whole_minutes
+        };
+        self.relay_billed_minutes = self.relay_billed_minutes.saturating_add(billed);
         self.relay_sessions = self.relay_sessions.saturating_add(1);
     }
 
@@ -178,12 +190,7 @@ impl RelayUsageMetrics {
     /// keeps short sessions from reading as free.
     #[must_use]
     pub const fn relay_session_minutes(&self) -> u64 {
-        let minutes = self.relay_session_seconds / 60;
-        if self.relay_session_seconds.is_multiple_of(60) {
-            minutes
-        } else {
-            minutes.saturating_add(1)
-        }
+        self.relay_billed_minutes
     }
 
     /// Exports the M5 cost metrics in stable, reproducible units.
@@ -529,6 +536,21 @@ mod tests {
             1,
             "one second of relay time is still one billed minute"
         );
+    }
+
+    #[test]
+    fn relay_session_minutes_round_each_session_instead_of_combined_time() {
+        let mut usage = RelayUsageMetrics::default();
+        usage.record_relay_session(Duration::from_secs(30));
+        usage.record_relay_session(Duration::from_secs(30));
+        assert_eq!(usage.relay_session_seconds(), 60);
+        assert_eq!(usage.relay_session_minutes(), 2);
+        usage.record_relay_session(Duration::from_millis(1));
+        assert_eq!(usage.relay_session_minutes(), 3);
+        usage.record_relay_session(Duration::from_secs(60) + Duration::from_millis(1));
+        assert_eq!(usage.relay_session_minutes(), 5);
+        usage.record_relay_session(Duration::ZERO);
+        assert_eq!(usage.relay_session_minutes(), 5);
     }
 
     /// A multi-session ledger sums every session, not just the last.
