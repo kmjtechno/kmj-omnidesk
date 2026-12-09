@@ -59,9 +59,8 @@ where
     R: RenderAdapter,
     T: Transport,
 {
-    let result = run_pipeline_once_inner(
-        capture, encoder, transport, decoder, renderer, suppressor,
-    );
+    let result =
+        run_pipeline_once_inner(capture, encoder, transport, decoder, renderer, suppressor);
     if result.is_err() {
         // A failed encode, send, receive or paint must never poison static
         // suppression: retrying identical pixels after recovery is essential.
@@ -245,15 +244,23 @@ mod tests {
         let mut suppressor = StaticFrameSuppressor::default();
         assert_eq!(
             run_pipeline_once(
-                &mut capture, &mut encoder, &mut transport, &mut decoder,
-                &mut renderer, &mut suppressor,
+                &mut capture,
+                &mut encoder,
+                &mut transport,
+                &mut decoder,
+                &mut renderer,
+                &mut suppressor,
             ),
             Err(PipelineError::Frame(FrameError::AdapterFailure))
         );
         assert!(matches!(
             run_pipeline_once(
-                &mut capture, &mut encoder, &mut transport, &mut decoder,
-                &mut renderer, &mut suppressor,
+                &mut capture,
+                &mut encoder,
+                &mut transport,
+                &mut decoder,
+                &mut renderer,
+                &mut suppressor,
             ),
             Ok(PipelineOutcome::Rendered(_))
         ));
