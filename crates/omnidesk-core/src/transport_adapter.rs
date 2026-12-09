@@ -407,6 +407,18 @@ fn host_negotiate_and_authenticate_session_inner<T: Transport>(
         }
     };
 
+    // The untrusted Hello must satisfy tenant isolation BEFORE disclosing a
+    // challenge or consuming further CPU. Signature verification independently
+    // repeats the same check at the trusted-store boundary.
+    if adapter.local_tenant.trim().is_empty()
+        || peer_tenant.trim().is_empty()
+        || peer_tenant != adapter.local_tenant
+    {
+        return Err(TransportSessionError::TenantMismatch {
+            expected: adapter.local_tenant.clone(),
+            received: peer_tenant,
+        });
+    }
     let peer_id = PeerIdentity::new(&device_id).map_err(TransportSessionError::Session)?;
     adapter.begin_negotiation(peer_id)?;
 
@@ -657,6 +669,43 @@ mod diagnostic_tests {
             self.closed = true;
             self.incoming.clear();
         }
+    }
+
+    #[test]
+    fn host_rejects_cross_tenant_hello_before_generating_challenge() {
+        let mut transport = ScriptedAuthTransport::new(vec![SessionAuthWireMessage::Hello {
+            device_id: "device-a".to_owned(),
+            peer_tenant: "tenant-wrong".to_owned(),
+        }]);
+        let mut adapter = TransportSessionAdapter::new(&mut transport, "tenant-approved");
+        let store = TrustedDeviceStore::new();
+        assert!(matches!(
+            host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
+            Err(TransportSessionError::TenantMismatch { .. })
+        ));
+        assert!(transport.closed);
+        assert_eq!(transport.outgoing, Vec::<Vec<u8>>::new());
+    }
+
+    #[test]
+    fn peer_accepts_matching_success_identity_without_authorizing_control() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[41_u8; 32]);
+        let mut transport = ScriptedAuthTransport::new(vec![
+            SessionAuthWireMessage::Challenge { nonce: [17_u8; 32] },
+            SessionAuthWireMessage::Success {
+                device_id: "my-device".to_owned(),
+            },
+        ]);
+        assert_eq!(
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "tenant-a"),
+            Ok("my-device".to_owned())
+        );
+        assert!(!transport.closed);
+        assert_eq!(transport.outgoing.len(), 2);
+        assert!(matches!(
+            SessionAuthWireMessage::from_bytes(&transport.outgoing[1]),
+            Ok(SessionAuthWireMessage::Proof { .. })
+        ));
     }
 
     #[test]
