@@ -484,9 +484,8 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     device_id: &str,
     tenant: &str,
 ) -> Result<String, TransportSessionError> {
-    let result = peer_negotiate_and_authenticate_session_inner(
-        transport, signing_key, device_id, tenant,
-    );
+    let result =
+        peer_negotiate_and_authenticate_session_inner(transport, signing_key, device_id, tenant);
     if result.is_err() {
         transport.close();
     }
@@ -670,12 +669,7 @@ mod diagnostic_tests {
             },
         ]);
         assert_eq!(
-            peer_negotiate_and_authenticate_session(
-                &mut transport,
-                &key,
-                "my-device",
-                "tenant-a",
-            ),
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "tenant-a",),
             Err(TransportSessionError::PeerIdentityMismatch)
         );
         assert!(transport.closed);
@@ -685,16 +679,11 @@ mod diagnostic_tests {
     #[test]
     fn peer_refuses_zero_nonce_before_producing_signature() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[38_u8; 32]);
-        let mut transport = ScriptedAuthTransport::new(vec![
-            SessionAuthWireMessage::Challenge { nonce: [0_u8; 32] },
-        ]);
+        let mut transport = ScriptedAuthTransport::new(vec![SessionAuthWireMessage::Challenge {
+            nonce: [0_u8; 32],
+        }]);
         assert_eq!(
-            peer_negotiate_and_authenticate_session(
-                &mut transport,
-                &key,
-                "my-device",
-                "tenant-a",
-            ),
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "tenant-a",),
             Err(TransportSessionError::Auth(AuthenticationError::ZeroNonce))
         );
         assert_eq!(transport.outgoing.len(), 1);
@@ -706,12 +695,7 @@ mod diagnostic_tests {
         let key = ed25519_dalek::SigningKey::from_bytes(&[39_u8; 32]);
         let mut transport = ScriptedAuthTransport::new(vec![]);
         assert!(matches!(
-            peer_negotiate_and_authenticate_session(
-                &mut transport,
-                &key,
-                "my-device",
-                "   ",
-            ),
+            peer_negotiate_and_authenticate_session(&mut transport, &key, "my-device", "   ",),
             Err(TransportSessionError::Protocol(_))
         ));
         assert!(transport.outgoing.is_empty());
