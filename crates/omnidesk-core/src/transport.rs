@@ -46,7 +46,7 @@ pub trait Transport {
     /// TCP implementations reject the length prefix before allocating payloads.
     ///
     /// # Errors
-    /// Returns PayloadTooLarge for frames above the caller's explicit bound.
+    /// Returns [`TransportError::PayloadTooLarge`] for frames above the caller's explicit bound.
     fn receive_bounded(&mut self, max_bytes: usize) -> Result<Option<Vec<u8>>, TransportError> {
         match self.receive()? {
             Some(payload) if payload.len() > max_bytes => Err(TransportError::PayloadTooLarge),
