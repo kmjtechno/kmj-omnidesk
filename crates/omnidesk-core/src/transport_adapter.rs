@@ -673,18 +673,18 @@ mod diagnostic_tests {
 
     #[test]
     fn host_rejects_cross_tenant_hello_before_generating_challenge() {
-        let mut transport = ScriptedAuthTransport::new(vec![SessionAuthWireMessage::Hello {
+        let transport = ScriptedAuthTransport::new(vec![SessionAuthWireMessage::Hello {
             device_id: "device-a".to_owned(),
             peer_tenant: "tenant-wrong".to_owned(),
         }]);
-        let mut adapter = TransportSessionAdapter::new(&mut transport, "tenant-approved");
+        let mut adapter = TransportSessionAdapter::new(transport, "tenant-approved");
         let store = TrustedDeviceStore::new();
         assert!(matches!(
             host_negotiate_and_authenticate_session(&mut adapter, &store, 1_000_000),
             Err(TransportSessionError::TenantMismatch { .. })
         ));
-        assert!(transport.closed);
-        assert_eq!(transport.outgoing, Vec::<Vec<u8>>::new());
+        assert!(adapter.transport().closed);
+        assert_eq!(adapter.transport().outgoing, Vec::<Vec<u8>>::new());
     }
 
     #[test]
