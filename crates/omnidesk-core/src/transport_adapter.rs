@@ -451,6 +451,15 @@ fn host_authenticate_with_password_inner<T: Transport>(
             // Password knowledge cannot establish the remote host's
             // identity, confidentiality or integrity of a raw TCP channel.
             // Never accept an unbound proof as remote-control authorization.
+            // The password proof binds host and client IDs, but those IDs
+            // originate on the wire. Match both to the independently known
+            // local host and original Hello identity BEFORE password HMAC.
+            if local_device_id.trim().is_empty()
+                || host_id != local_device_id
+                || client_id != device_id
+            {
+                return Err(TransportSessionError::PeerIdentityMismatch);
+            }
             if !adapter
                 .transport_mut()
                 .is_peer_authenticated_and_encrypted()
@@ -846,6 +855,69 @@ mod transport_security_tests {
             Err(TransportSessionError::UnverifiedControlBlocked)
         );
         assert_eq!(transport.receive(), Err(TransportError::Closed));
+    }
+
+    // Synthetic encrypted marker is only for negative identity-binding tests;
+    // it is NOT a production cryptographic transport implementation.
+    #[derive(Debug, Default)]
+    struct TestSecureLoopback(LoopbackTransport);
+
+    impl Transport for TestSecureLoopback {
+        fn path_kind(&self) -> crate::transport::PathKind {
+            self.0.path_kind()
+        }
+
+        fn is_peer_authenticated_and_encrypted(&self) -> bool {
+            true
+        }
+
+        fn send(&mut self, payload: &[u8]) -> Result<(), TransportError> {
+            self.0.send(payload)
+        }
+
+        fn receive(&mut self) -> Result<Option<Vec<u8>>, TransportError> {
+            self.0.receive()
+        }
+
+        fn close(&mut self) {
+            self.0.close();
+        }
+    }
+
+    #[test]
+    fn host_password_proof_cannot_swap_hello_client_or_local_host_identity() {
+        for (claimed_host, claimed_client) in [
+            ("wrong-host", "device-a"),
+            ("host-a", "other-client"),
+        ] {
+            let mut transport = TestSecureLoopback::default();
+            transport
+                .send(&SessionAuthWireMessage::Hello {
+                    device_id: "device-a".to_owned(),
+                    peer_tenant: "tenant-a".to_owned(),
+                }.to_bytes().unwrap())
+                .unwrap();
+            transport
+                .send(&SessionAuthWireMessage::PasswordProof {
+                    host_id: claimed_host.to_owned(),
+                    client_id: claimed_client.to_owned(),
+                    proof: [0_u8; 32],
+                }.to_bytes().unwrap())
+                .unwrap();
+            let mut adapter = TransportSessionAdapter::new(transport, "tenant-a");
+            assert_eq!(
+                host_negotiate_and_authenticate_session_with_password(
+                    &mut adapter,
+                    &TrustedDeviceStore::new(),
+                    "host-a",
+                    None,
+                    1_000,
+                ),
+                Err(TransportSessionError::PeerIdentityMismatch)
+            );
+            assert_eq!(adapter.session().state(), SessionState::Closed);
+            assert_eq!(adapter.transport_mut().send(b"retry"), Err(TransportError::Closed));
+        }
     }
 
     #[test]
