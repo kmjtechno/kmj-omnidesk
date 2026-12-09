@@ -1368,7 +1368,10 @@ mod tests {
             ))
         );
         assert_eq!(manager.active_lease().unwrap().last_accepted_sequence, 1);
-        assert_eq!(manager.evaluate_state(1_001_100).unwrap(), LicenseState::Restricted);
+        assert_eq!(
+            manager.evaluate_state(1_001_100).unwrap(),
+            LicenseState::Restricted
+        );
         assert!(manager.check_session_allowed(1_001_100, 0).is_err());
     }
 
@@ -1455,7 +1458,10 @@ mod tests {
                 last_trusted_server_time: 1_001_000,
             })
         );
-        assert_eq!(manager.active_lease().unwrap().last_trusted_server_time, 1_001_000);
+        assert_eq!(
+            manager.active_lease().unwrap().last_trusted_server_time,
+            1_001_000
+        );
     }
 
     #[test]
