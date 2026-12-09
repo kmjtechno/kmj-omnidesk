@@ -47,6 +47,9 @@ pub const RENEWAL_PROOF_SCHEME: &str = "KMJ-OMNIDESK-RENEW-v1";
 /// Maximum length of a signed entitlement compact token string (128 KiB).
 pub const MAX_SIGNED_ENTITLEMENT_STRING_LEN: usize = 128 * 1024;
 
+/// Maximum Main Platform lifecycle response size, checked before JSON parsing.
+const MAX_LICENSING_RESPONSE_BYTES: usize = 256 * 1024;
+
 /// Wire request payload for `POST /api/v1/licensing/omnidesk/activations`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -523,6 +526,14 @@ impl LicensingManager {
         response_bytes: &[u8],
         now: u64,
     ) -> Result<LicenseState, LicensingClientError> {
+        if response_bytes.len() > MAX_LICENSING_RESPONSE_BYTES {
+            if let Some(lease) = self.active_lease.as_mut() {
+                lease.require_signed_renewal();
+            }
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "licensing response exceeds size limit",
+            ));
+        }
         let verifier = self
             .verifier
             .as_mut()
@@ -665,6 +676,11 @@ impl LicensingManager {
         response_bytes: &[u8],
         client_nonce: &str,
     ) -> Result<RenewLeaseRequest, LicensingClientError> {
+        if response_bytes.len() > MAX_LICENSING_RESPONSE_BYTES {
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "licensing response exceeds size limit",
+            ));
+        }
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
             return Err(LicensingClientError::ServerRejected {
                 error: error_resp.error,
@@ -706,6 +722,14 @@ impl LicensingManager {
         response_bytes: &[u8],
         now: u64,
     ) -> Result<LicenseState, LicensingClientError> {
+        if response_bytes.len() > MAX_LICENSING_RESPONSE_BYTES {
+            if let Some(lease) = self.active_lease.as_mut() {
+                lease.require_signed_renewal();
+            }
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "licensing response exceeds size limit",
+            ));
+        }
         let verifier = self
             .verifier
             .as_mut()
@@ -833,6 +857,14 @@ impl LicensingManager {
         response_bytes: &[u8],
         now: u64,
     ) -> Result<LicenseState, LicensingClientError> {
+        if response_bytes.len() > MAX_LICENSING_RESPONSE_BYTES {
+            if let Some(lease) = self.active_lease.as_mut() {
+                lease.server_state_floor = Some(LicenseState::Restricted);
+            }
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "licensing response exceeds size limit",
+            ));
+        }
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
             // An explicit server rejection is not a network timeout. Never
             // continue authorizing cached sessions using a rejected status.
@@ -2305,6 +2337,54 @@ mod tests {
         assert_eq!(
             manager.evaluate_state(1_001_050).unwrap(),
             LicenseState::Restricted
+        );
+    }
+
+    #[test]
+    fn oversized_lifecycle_responses_fail_closed_before_json_allocation() {
+        let oversized = vec![b'x'; MAX_LICENSING_RESPONSE_BYTES + 1];
+        let expected = LicensingClientError::InvalidResponseFormat(
+            "licensing response exceeds size limit",
+        );
+        let (mut status_manager, _) = activated_manager_for_platform_status();
+        assert_eq!(
+            status_manager
+                .process_status_response(&oversized, 1_001_000)
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            status_manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        let (mut renewal_manager, _) = activated_manager_for_platform_status();
+        assert_eq!(
+            renewal_manager
+                .process_renewal_response(&oversized, 1_001_000)
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            renewal_manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        let (mut activation_manager, _) = activated_manager_for_platform_status();
+        assert_eq!(
+            activation_manager
+                .process_activation_response(&oversized, 1_001_000)
+                .unwrap_err(),
+            expected
+        );
+        assert_eq!(
+            activation_manager.evaluate_state(1_001_050).unwrap(),
+            LicenseState::Restricted
+        );
+        let (challenge_manager, _) = activated_manager_for_platform_status();
+        assert_eq!(
+            challenge_manager
+                .create_renewal_request_from_challenge_response(&oversized, "client-nonce")
+                .unwrap_err(),
+            expected
         );
     }
 
