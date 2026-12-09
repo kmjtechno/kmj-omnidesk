@@ -129,7 +129,7 @@ fn is_approved_dns_label(label: &str) -> bool {
     let bytes = label.as_bytes();
     !bytes.is_empty()
         && bytes.len() <= 63
-        && bytes[0].is_ascii_lowercase()
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
         && bytes[bytes.len() - 1].is_ascii_alphanumeric()
         && bytes
             .iter()
@@ -162,6 +162,10 @@ mod tests {
     fn owner_enabled_kmj_worker_endpoint_permits_relay_fallback_only() {
         let url = "wss://omnidesk-relay-wss-pilot.kmjtechno-net.workers.dev/relay";
         let settings = PlatformRelaySettings::parse(&response(url)).unwrap();
+        assert!(PlatformRelaySettings::parse(&response(
+            "wss://2node.kmjtechno.com/relay"
+        ))
+        .is_ok());
         assert_eq!(settings.relay_url(), Some(url));
         assert!(settings.relay_lite_mode());
         assert!(settings.selection_policy().allow_fallback);
