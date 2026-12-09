@@ -650,9 +650,10 @@ impl LicensingManager {
                 message: error_resp.message,
             });
         }
-        let challenge: RenewalChallengeResponse = serde_json::from_slice(response_bytes).map_err(|_| {
-            LicensingClientError::InvalidResponseFormat("malformed RenewalChallengeResponse")
-        })?;
+        let challenge: RenewalChallengeResponse =
+            serde_json::from_slice(response_bytes).map_err(|_| {
+                LicensingClientError::InvalidResponseFormat("malformed RenewalChallengeResponse")
+            })?;
         let lease = self
             .active_lease
             .as_ref()
@@ -2095,9 +2096,8 @@ mod tests {
         assert!(!request.device_signature.is_empty());
 
         let mut wrong_activation = good.clone();
-        wrong_activation["activation_id"] = serde_json::json!(
-            "11111111-1111-4111-8111-111111111111"
-        );
+        wrong_activation["activation_id"] =
+            serde_json::json!("11111111-1111-4111-8111-111111111111");
         assert_eq!(
             manager.create_renewal_request_from_challenge_response(
                 &serde_json::to_vec(&wrong_activation).unwrap(),
