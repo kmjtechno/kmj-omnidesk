@@ -20,6 +20,9 @@ use crate::{
     trusted_device_store::{TrustedDeviceRecord, TrustedDeviceStore},
 };
 
+// Pre-authentication control frames must not allocate unrestricted payloads.
+const MAX_AUTH_WIRE_BYTES: usize = 4 * 1024;
+
 /// Errors encountered during authenticated transport session lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportSessionError {
@@ -38,17 +41,15 @@ impl fmt::Display for TransportSessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Transport(err) => write!(f, "transport error: {err:?}"),
+            Self::Session(SessionError::CrossTenantMismatch { .. }) => {
+                write!(f, "session error: cross-tenant boundary violation")
+            }
             Self::Session(err) => write!(f, "session error: {err:?}"),
             Self::Auth(err) => write!(f, "authentication error: {err:?}"),
             Self::UntrustedPeer => write!(f, "peer public key is not enrolled in trusted store"),
             Self::PeerRevoked => write!(f, "peer trust record has been revoked"),
             Self::TrustExpired => write!(f, "peer trust has expired"),
-            Self::TenantMismatch { expected, received } => {
-                write!(
-                    f,
-                    "cross-tenant boundary violation: expected '{expected}', received '{received}'"
-                )
-            }
+            Self::TenantMismatch { .. } => write!(f, "cross-tenant boundary violation"),
             Self::UnverifiedControlBlocked => {
                 write!(
                     f,
@@ -107,8 +108,9 @@ impl<T: Transport> TransportSessionAdapter<T> {
         &self.transport
     }
 
-    /// Mutably accesses the underlying transport.
-    pub const fn transport_mut(&mut self) -> &mut T {
+    // Never expose raw mutable transport to external callers: that bypasses
+    // the verified-control send/receive boundary.
+    const fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }
 
@@ -181,7 +183,10 @@ impl<T: Transport> TransportSessionAdapter<T> {
         store: &TrustedDeviceStore,
         now_epoch_secs: u64,
     ) -> Result<TrustedDeviceRecord, TransportSessionError> {
-        if self.local_tenant != peer_tenant {
+        if self.local_tenant.trim().is_empty()
+            || peer_tenant.trim().is_empty()
+            || self.local_tenant != peer_tenant
+        {
             return Err(TransportSessionError::TenantMismatch {
                 expected: self.local_tenant.clone(),
                 received: peer_tenant.to_owned(),
@@ -198,7 +203,7 @@ impl<T: Transport> TransportSessionAdapter<T> {
             return Err(TransportSessionError::PeerRevoked);
         }
 
-        if now_epoch_secs > record.trust_expires_at_epoch_secs {
+        if now_epoch_secs >= record.trust_expires_at_epoch_secs {
             return Err(TransportSessionError::TrustExpired);
         }
 
@@ -300,7 +305,14 @@ impl SessionAuthWireMessage {
     ///
     /// Returns [`TransportSessionError::Protocol`] on serialization failure.
     pub fn to_bytes(&self) -> Result<Vec<u8>, TransportSessionError> {
-        serde_json::to_vec(self).map_err(|e| TransportSessionError::Protocol(e.to_string()))
+        let bytes =
+            serde_json::to_vec(self).map_err(|e| TransportSessionError::Protocol(e.to_string()))?;
+        if bytes.len() > MAX_AUTH_WIRE_BYTES {
+            return Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ));
+        }
+        Ok(bytes)
     }
 
     /// Deserializes auth wire message from JSON bytes.
@@ -309,6 +321,11 @@ impl SessionAuthWireMessage {
     ///
     /// Returns [`TransportSessionError::Protocol`] on deserialization failure.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, TransportSessionError> {
+        if bytes.len() > MAX_AUTH_WIRE_BYTES {
+            return Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ));
+        }
         serde_json::from_slice(bytes).map_err(|e| TransportSessionError::Protocol(e.to_string()))
     }
 }
@@ -321,15 +338,31 @@ impl SessionAuthWireMessage {
 /// # Errors
 ///
 /// Returns [`TransportSessionError`] if negotiation, authentication, or transport fails.
-#[allow(clippy::too_many_lines)]
 pub fn host_negotiate_and_authenticate_session_with_password<T: Transport>(
+    adapter: &mut TransportSessionAdapter<T>,
+    store: &TrustedDeviceStore,
+    local_device_id: &str,
+    password_mgr: Option<&mut crate::password_auth::SessionPasswordManager>,
+    now_epoch_secs: u64,
+) -> Result<TrustedDeviceRecord, TransportSessionError> {
+    let result = host_authenticate_with_password_inner(
+        adapter, store, local_device_id, password_mgr, now_epoch_secs,
+    );
+    if result.is_err() {
+        adapter.close();
+    }
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+fn host_authenticate_with_password_inner<T: Transport>(
     adapter: &mut TransportSessionAdapter<T>,
     store: &TrustedDeviceStore,
     local_device_id: &str,
     mut password_mgr: Option<&mut crate::password_auth::SessionPasswordManager>,
     now_epoch_secs: u64,
 ) -> Result<TrustedDeviceRecord, TransportSessionError> {
-    let raw = adapter.transport_mut().receive()?.ok_or_else(|| {
+    let raw = adapter.transport_mut().receive_bounded(MAX_AUTH_WIRE_BYTES)?.ok_or_else(|| {
         TransportSessionError::Protocol("connection closed before hello".to_owned())
     })?;
 
@@ -358,7 +391,7 @@ pub fn host_negotiate_and_authenticate_session_with_password<T: Transport>(
     let challenge_msg = SessionAuthWireMessage::Challenge { nonce };
     adapter.transport_mut().send(&challenge_msg.to_bytes()?)?;
 
-    let raw_proof = adapter.transport_mut().receive()?.ok_or_else(|| {
+    let raw_proof = adapter.transport_mut().receive_bounded(MAX_AUTH_WIRE_BYTES)?.ok_or_else(|| {
         TransportSessionError::Protocol("connection closed before proof".to_owned())
     })?;
 
@@ -518,7 +551,7 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     transport.send(&hello.to_bytes()?)?;
 
     let raw_challenge = transport
-        .receive()?
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| TransportSessionError::Protocol("no challenge received".to_owned()))?;
 
     let nonce = match SessionAuthWireMessage::from_bytes(&raw_challenge)? {
@@ -546,7 +579,7 @@ pub fn peer_negotiate_and_authenticate_session<T: Transport>(
     transport.send(&proof.to_bytes()?)?;
 
     let raw_response = transport
-        .receive()?
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| TransportSessionError::Protocol("no auth response received".to_owned()))?;
 
     match SessionAuthWireMessage::from_bytes(&raw_response)? {
@@ -590,7 +623,7 @@ pub fn peer_negotiate_and_authenticate_with_password<T: Transport>(
     transport.send(&hello.to_bytes()?)?;
 
     let raw_challenge = transport
-        .receive()?
+        .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| TransportSessionError::Protocol("no challenge received".to_owned()))?;
 
     let nonce = match SessionAuthWireMessage::from_bytes(&raw_challenge)? {
@@ -615,7 +648,7 @@ pub fn peer_negotiate_and_authenticate_with_password<T: Transport>(
     };
     transport.send(&proof_msg.to_bytes()?)?;
 
-    let raw_response = transport.receive()?.ok_or_else(|| {
+    let raw_response = transport.receive_bounded(MAX_AUTH_WIRE_BYTES)?.ok_or_else(|| {
         TransportSessionError::Protocol("no response received after proof".to_owned())
     })?;
 
@@ -627,5 +660,48 @@ pub fn peer_negotiate_and_authenticate_with_password<T: Transport>(
         _ => Err(TransportSessionError::Protocol(
             "unexpected auth wire response".to_owned(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod transport_security_tests {
+    use super::*;
+    use crate::transport::LoopbackTransport;
+
+    #[test]
+    fn oversized_auth_json_fails_closed_in_both_directions() {
+        let oversized = vec![b'x'; MAX_AUTH_WIRE_BYTES + 1];
+        assert_eq!(
+            SessionAuthWireMessage::from_bytes(&oversized),
+            Err(TransportSessionError::Protocol(
+                "authentication frame exceeds 4096 bytes".to_owned(),
+            ))
+        );
+        assert!(matches!(
+            SessionAuthWireMessage::Reject {
+                reason: "x".repeat(MAX_AUTH_WIRE_BYTES),
+            }
+            .to_bytes(),
+            Err(TransportSessionError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn malformed_hello_closes_private_transport_and_session() {
+        let mut adapter = TransportSessionAdapter::new(LoopbackTransport::default(), "tenant-a");
+        adapter.transport_mut().send(b"{").expect("inject malformed hello");
+        let store = TrustedDeviceStore::new();
+        assert!(host_negotiate_and_authenticate_session(&mut adapter, &store, 100).is_err());
+        assert_eq!(adapter.session().state(), SessionState::Closed);
+        assert_eq!(adapter.transport_mut().send(b"later"), Err(TransportError::Closed));
+    }
+
+    #[test]
+    fn tenant_mismatch_wire_errors_cannot_disclose_tenant_names() {
+        let mismatch = TransportSessionError::TenantMismatch {
+            expected: "owner-private".to_owned(),
+            received: "external-tenant".to_owned(),
+        };
+        assert_eq!(mismatch.to_string(), "cross-tenant boundary violation");
     }
 }
