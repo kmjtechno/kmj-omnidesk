@@ -2093,7 +2093,7 @@ mod tests {
         assert_eq!(request.activation_id, activation_id);
         assert_eq!(request.server_challenge, "nonce-from-main-platform");
         assert_eq!(request.proof_scheme, RENEWAL_PROOF_SCHEME);
-        assert!(!request.device_signature.is_empty());
+        assert_ne!(request.device_signature, "");
 
         let mut wrong_activation = good.clone();
         wrong_activation["activation_id"] =
