@@ -367,8 +367,8 @@ pub fn host_negotiate_and_authenticate_session<T: Transport>(
         .transport_mut()
         .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| {
-        TransportSessionError::Protocol("connection closed before hello".to_owned())
-    })?;
+            TransportSessionError::Protocol("connection closed before hello".to_owned())
+        })?;
 
     let hello = SessionAuthWireMessage::from_bytes(&raw)?;
     let (device_id, peer_tenant) = match hello {
@@ -399,8 +399,8 @@ pub fn host_negotiate_and_authenticate_session<T: Transport>(
         .transport_mut()
         .receive_bounded(MAX_AUTH_WIRE_BYTES)?
         .ok_or_else(|| {
-        TransportSessionError::Protocol("connection closed before proof".to_owned())
-    })?;
+            TransportSessionError::Protocol("connection closed before proof".to_owned())
+        })?;
 
     let proof_msg = SessionAuthWireMessage::from_bytes(&raw_proof)?;
     let (public_key, signature) = match proof_msg {
