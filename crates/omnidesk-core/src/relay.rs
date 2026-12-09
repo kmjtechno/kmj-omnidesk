@@ -124,9 +124,7 @@ impl RelayUsageMetrics {
         // Each session is individually rounded up; aggregating seconds first
         // silently undercounts two short sessions and sub-second traffic.
         let whole_minutes = duration.as_secs() / 60;
-        let billed = if !duration.as_secs().is_multiple_of(60)
-            || duration.subsec_nanos() != 0
-        {
+        let billed = if !duration.as_secs().is_multiple_of(60) || duration.subsec_nanos() != 0 {
             whole_minutes.saturating_add(1)
         } else {
             whole_minutes
