@@ -905,6 +905,7 @@ mod transport_security_tests {
     #[test]
     fn host_refuses_signed_key_claiming_another_enrolled_device_id() {
         use crate::trusted_device_store::{PersistedDeviceStatus, TrustedDeviceRecord};
+        use ed25519_dalek::Signer;
 
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&[17_u8; 32]);
         let mut store = TrustedDeviceStore::new();
@@ -954,7 +955,6 @@ mod transport_security_tests {
 
         // The direct adapter API has the same ID/key binding, not only the
         // host-side wire wrapper. Use a valid signed proof to isolate the ID check.
-        use ed25519_dalek::Signer;
         let mut direct = TransportSessionAdapter::new(LoopbackTransport::default(), "tenant-a");
         direct
             .begin_negotiation(PeerIdentity::new("spoofed-device").unwrap())
