@@ -662,7 +662,8 @@ mod tests {
 
     #[test]
     fn bounded_reader_rejects_growth_past_limit_after_metadata_check() {
-        let over_limit = vec![b'x'; usize::try_from(MAX_STORE_FILE_BYTES + 33).expect("bounded max fits usize")];
+        let over_limit =
+            vec![b'x'; usize::try_from(MAX_STORE_FILE_BYTES + 33).expect("bounded max fits usize")];
         assert_eq!(
             read_bounded_store(std::io::Cursor::new(over_limit)),
             Err(DeviceStoreError::FileTooLarge {
@@ -670,7 +671,8 @@ mod tests {
                 max: MAX_STORE_FILE_BYTES,
             })
         );
-        let within_limit = vec![b'x'; usize::try_from(MAX_STORE_FILE_BYTES).expect("bounded max fits usize")];
+        let within_limit =
+            vec![b'x'; usize::try_from(MAX_STORE_FILE_BYTES).expect("bounded max fits usize")];
         assert_eq!(
             read_bounded_store(std::io::Cursor::new(&within_limit)),
             Ok(within_limit)
