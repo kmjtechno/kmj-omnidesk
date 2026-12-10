@@ -6,6 +6,8 @@ use std::{
 };
 
 const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FRAME_QUEUE_BYTES: usize = 2 * MAX_FRAME_BYTES;
+const MAX_FRAME_QUEUE_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -19,6 +21,7 @@ pub enum FrameError {
     SizeMismatch,
     FrameTooLarge,
     QueueCapacityZero,
+    QueueCapacityTooLarge,
     QueueFull,
     AdapterFailure,
 }
@@ -161,6 +164,7 @@ pub trait RenderAdapter {
 #[derive(Debug)]
 pub struct BoundedFrameQueue {
     capacity: usize,
+    queued_bytes: usize,
     frames: VecDeque<Frame>,
 }
 
@@ -169,14 +173,17 @@ impl BoundedFrameQueue {
     ///
     /// # Errors
     ///
-    /// Returns `FrameError::QueueCapacityZero` when capacity is zero.
+    /// Returns an error for zero or unreasonably large queue capacity.
     pub fn new(capacity: usize) -> Result<Self, FrameError> {
         if capacity == 0 {
             return Err(FrameError::QueueCapacityZero);
         }
-
+        if capacity > MAX_FRAME_QUEUE_CAPACITY {
+            return Err(FrameError::QueueCapacityTooLarge);
+        }
         Ok(Self {
             capacity,
+            queued_bytes: 0,
             frames: VecDeque::with_capacity(capacity),
         })
     }
@@ -187,15 +194,35 @@ impl BoundedFrameQueue {
     ///
     /// Returns `FrameError::QueueFull` when the fixed capacity is exhausted.
     pub fn push(&mut self, frame: Frame) -> Result<(), FrameError> {
-        if self.frames.len() >= self.capacity {
+        let frame_bytes = frame.data().len();
+        if self.frames.len() >= self.capacity
+            || self
+                .queued_bytes
+                .checked_add(frame_bytes)
+                .is_none_or(|sum| sum > MAX_FRAME_QUEUE_BYTES)
+        {
             return Err(FrameError::QueueFull);
         }
         self.frames.push_back(frame);
+        self.queued_bytes += frame_bytes;
         Ok(())
     }
 
     pub fn pop(&mut self) -> Option<Frame> {
-        self.frames.pop_front()
+        let frame = self.frames.pop_front()?;
+        self.queued_bytes -= frame.data().len();
+        Some(frame)
+    }
+
+    #[must_use]
+    pub const fn queued_bytes(&self) -> usize {
+        self.queued_bytes
+    }
+
+    /// Drop every queued frame when a session disconnects or changes peer.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.queued_bytes = 0;
     }
 
     #[must_use]
@@ -209,18 +236,40 @@ impl BoundedFrameQueue {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviousFrame {
+    width: u32,
+    height: u32,
+    stride: u32,
+    pixels: Vec<u8>,
+}
+
 #[derive(Debug, Default)]
 pub struct StaticFrameSuppressor {
-    previous: Option<Vec<u8>>,
+    previous: Option<PreviousFrame>,
 }
 
 impl StaticFrameSuppressor {
+    /// After reconnect or monitor switch, the first frame is always required.
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+
     pub fn should_send(&mut self, frame: &Frame) -> bool {
-        if self.previous.as_deref() == Some(frame.data()) {
+        if self.previous.as_ref().is_some_and(|previous| {
+            previous.width == frame.width()
+                && previous.height == frame.height()
+                && previous.stride == frame.stride()
+                && previous.pixels.as_slice() == frame.data()
+        }) {
             return false;
         }
-
-        self.previous = Some(frame.data().to_vec());
+        self.previous = Some(PreviousFrame {
+            width: frame.width(),
+            height: frame.height(),
+            stride: frame.stride(),
+            pixels: frame.data().to_vec(),
+        });
         true
     }
 }
@@ -275,6 +324,61 @@ mod tests {
             Frame::new_bgra(2, 2, 8, vec![0; 15]),
             Err(FrameError::SizeMismatch)
         );
+    }
+
+    #[test]
+    fn session_restart_clears_pending_frames_and_static_suppression() {
+        let mut queue = BoundedFrameQueue::new(2).expect("queue");
+        let first = frame(1);
+        queue
+            .push(first.clone())
+            .expect("enqueue before disconnect");
+        assert_eq!(queue.len(), 1);
+        queue.clear();
+        assert_eq!(queue.queued_bytes(), 0);
+        assert!(queue.is_empty());
+        queue.push(first.clone()).expect("fresh session queue");
+
+        let mut suppressor = StaticFrameSuppressor::default();
+        assert!(suppressor.should_send(&first));
+        assert!(!suppressor.should_send(&first));
+        suppressor.reset();
+        assert!(suppressor.should_send(&first));
+    }
+
+    #[test]
+    fn frame_queue_refuses_unbounded_capacity_without_allocating() {
+        assert!(matches!(
+            BoundedFrameQueue::new(usize::MAX),
+            Err(FrameError::QueueCapacityTooLarge)
+        ));
+    }
+
+    #[test]
+    fn frame_queue_tracks_bytes_and_reuses_memory_budget() {
+        let mut queue = BoundedFrameQueue::new(2).expect("bounded queue");
+        let first = frame(1);
+        let frame_bytes = first.data().len();
+        queue.push(first).expect("first frame");
+        assert_eq!(queue.queued_bytes(), frame_bytes);
+        assert_eq!(queue.pop().expect("pop frame").data().len(), frame_bytes);
+        assert_eq!(queue.queued_bytes(), 0);
+        queue.queued_bytes = MAX_FRAME_QUEUE_BYTES;
+        assert_eq!(queue.push(frame(2)), Err(FrameError::QueueFull));
+        queue.queued_bytes = usize::MAX;
+        assert_eq!(queue.push(frame(3)), Err(FrameError::QueueFull));
+    }
+
+    #[test]
+    fn static_frame_suppression_includes_dimensions_and_stride() {
+        let pixels = vec![42_u8; 16];
+        let wide = Frame::new_bgra(2, 2, 8, pixels.clone()).expect("wide");
+        let tall = Frame::new_bgra(1, 4, 4, pixels).expect("tall");
+        let mut suppressor = StaticFrameSuppressor::default();
+        assert!(suppressor.should_send(&wide));
+        assert!(!suppressor.should_send(&wide));
+        assert!(suppressor.should_send(&tall));
+        assert!(!suppressor.should_send(&tall));
     }
 
     #[test]

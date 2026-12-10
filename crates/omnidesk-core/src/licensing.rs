@@ -252,8 +252,35 @@ impl Ed25519SignatureVerifier {
     }
 
     #[must_use]
-    pub fn key_count(&self) -> usize {
+    pub const fn key_count(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Advances the verifier's trusted clock before checking a new signature.
+    /// Never rewinds an already trusted key-validity decision.
+    pub fn advance_trusted_time(&mut self, now: u64) {
+        self.trusted_time = self.trusted_time.max(now);
+    }
+
+    #[must_use]
+    pub const fn trusted_time(&self) -> u64 {
+        self.trusted_time
+    }
+
+    /// Indicates whether the refreshed key set still trusts the exact public
+    /// key which signed a previously verified entitlement.
+    #[must_use]
+    pub fn retains_original_key(&self, previous: &Self, kid: &str) -> bool {
+        let Some(previous_key) = previous.keys.iter().find(|key| key.kid == kid) else {
+            return false;
+        };
+        self.keys.iter().any(|key| {
+            key.kid == kid
+                && key.public_key == previous_key.public_key
+                && key.status != LicenseKeyStatus::Revoked
+                && self.trusted_time >= key.not_before
+                && self.trusted_time < key.not_after
+        })
     }
 }
 

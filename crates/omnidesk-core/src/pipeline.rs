@@ -59,6 +59,31 @@ where
     R: RenderAdapter,
     T: Transport,
 {
+    let result =
+        run_pipeline_once_inner(capture, encoder, transport, decoder, renderer, suppressor);
+    if result.is_err() {
+        // A failed encode, send, receive or paint must never poison static
+        // suppression: retrying identical pixels after recovery is essential.
+        suppressor.reset();
+    }
+    result
+}
+
+fn run_pipeline_once_inner<C, E, D, R, T>(
+    capture: &mut C,
+    encoder: &mut E,
+    transport: &mut T,
+    decoder: &mut D,
+    renderer: &mut R,
+    suppressor: &mut StaticFrameSuppressor,
+) -> Result<PipelineOutcome, PipelineError>
+where
+    C: CaptureAdapter,
+    E: EncoderAdapter,
+    D: DecoderAdapter,
+    R: RenderAdapter,
+    T: Transport,
+{
     let frame = capture.capture()?;
     if !suppressor.should_send(&frame) {
         return Ok(PipelineOutcome::Suppressed);
@@ -191,6 +216,55 @@ mod tests {
         let output_frame = renderer.rendered.expect("rendered frame");
         assert_eq!(output_frame.format(), PixelFormat::Bgra8);
         assert_eq!(output_frame.data(), &[7_u8; 16]);
+    }
+
+    #[test]
+    fn failed_encoder_does_not_suppress_identical_frame_on_retry() {
+        struct FailFirstEncode(bool);
+        impl EncoderAdapter for FailFirstEncode {
+            fn encode(
+                &mut self,
+                frame: &Frame,
+                regions: &[DirtyRegion],
+            ) -> Result<EncodedFrame, FrameError> {
+                if !self.0 {
+                    self.0 = true;
+                    return Err(FrameError::AdapterFailure);
+                }
+                RawEncoder.encode(frame, regions)
+            }
+        }
+        let mut capture = SyntheticCapture {
+            frame: test_frame(),
+        };
+        let mut encoder = FailFirstEncode(false);
+        let mut transport = LoopbackTransport::default();
+        let mut decoder = RawDecoder;
+        let mut renderer = RecordingRenderer::default();
+        let mut suppressor = StaticFrameSuppressor::default();
+        assert_eq!(
+            run_pipeline_once(
+                &mut capture,
+                &mut encoder,
+                &mut transport,
+                &mut decoder,
+                &mut renderer,
+                &mut suppressor,
+            ),
+            Err(PipelineError::Frame(FrameError::AdapterFailure))
+        );
+        assert!(matches!(
+            run_pipeline_once(
+                &mut capture,
+                &mut encoder,
+                &mut transport,
+                &mut decoder,
+                &mut renderer,
+                &mut suppressor,
+            ),
+            Ok(PipelineOutcome::Rendered(_))
+        ));
+        assert_eq!(renderer.rendered.expect("fresh frame"), test_frame());
     }
 
     #[test]
