@@ -88,6 +88,23 @@ impl From<PersistedDeviceStatus> for DeviceStatus {
     }
 }
 
+// A store may grow after metadata verification; never read an unbounded
+// number of attacker-controlled bytes into process memory.
+fn read_bounded_store<R: Read>(reader: R) -> Result<Vec<u8>, DeviceStoreError> {
+    let mut content = Vec::new();
+    reader
+        .take(MAX_STORE_FILE_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(|err| DeviceStoreError::Io(format!("cannot read store file: {err}")))?;
+    if (content.len() as u64) > MAX_STORE_FILE_BYTES {
+        return Err(DeviceStoreError::FileTooLarge {
+            size: content.len() as u64,
+            max: MAX_STORE_FILE_BYTES,
+        });
+    }
+    Ok(content)
+}
+
 /// An enrolled, verified device record persisted on local disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDeviceRecord {
@@ -311,13 +328,11 @@ impl TrustedDeviceStore {
             });
         }
 
-        let mut file = File::open(path)
+        let file = File::open(path)
             .map_err(|err| DeviceStoreError::Io(format!("cannot open store file: {err}")))?;
-
-        let capacity = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-        let mut content = Vec::with_capacity(capacity);
-        file.read_to_end(&mut content)
-            .map_err(|err| DeviceStoreError::Io(format!("cannot read store file: {err}")))?;
+        // The file can grow between metadata() and open/read. Bound the actual
+        // bytes consumed, not only the earlier metadata snapshot.
+        let content = read_bounded_store(file)?;
 
         let envelope: StoreEnvelope = serde_json::from_slice(&content)
             .map_err(|err| DeviceStoreError::Json(format!("cannot deserialize store: {err}")))?;
@@ -643,6 +658,23 @@ mod tests {
         let path = dir.path().join("nonexistent.json");
         let loaded = TrustedDeviceStore::load_from_path(&path).expect("load empty");
         assert!(loaded.is_empty());
+    }
+
+    #[test]
+    fn bounded_reader_rejects_growth_past_limit_after_metadata_check() {
+        let over_limit = vec![b'x'; (MAX_STORE_FILE_BYTES + 33) as usize];
+        assert_eq!(
+            read_bounded_store(std::io::Cursor::new(over_limit)),
+            Err(DeviceStoreError::FileTooLarge {
+                size: MAX_STORE_FILE_BYTES + 1,
+                max: MAX_STORE_FILE_BYTES,
+            })
+        );
+        let within_limit = vec![b'x'; MAX_STORE_FILE_BYTES as usize];
+        assert_eq!(
+            read_bounded_store(std::io::Cursor::new(&within_limit)),
+            Ok(within_limit)
+        );
     }
 
     #[test]
