@@ -907,12 +907,18 @@ mod tests {
         ]);
 
         let mut store = TrustedDeviceStore::new();
-        let valid_pk = [0x55_u8; 32];
+        // Each device must own a distinct, valid Ed25519 key; reusing one
+        // public key across identities is intentionally rejected by the store.
+        let test_public_key = |seed: u8| {
+            ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .to_bytes()
+        };
         store
             .add(TrustedDeviceRecord {
                 device_id: "desk-trusted".to_owned(),
                 display_name: "Desk Trusted".to_owned(),
-                public_key: valid_pk,
+                public_key: test_public_key(1),
                 enrolled_at_epoch_secs: 1000,
                 trust_expires_at_epoch_secs: 2000,
                 managed: true,
@@ -925,7 +931,7 @@ mod tests {
             .add(TrustedDeviceRecord {
                 device_id: "desk-revoked".to_owned(),
                 display_name: "Desk Revoked".to_owned(),
-                public_key: valid_pk,
+                public_key: test_public_key(2),
                 enrolled_at_epoch_secs: 1000,
                 trust_expires_at_epoch_secs: 2000,
                 managed: true,
@@ -938,7 +944,7 @@ mod tests {
             .add(TrustedDeviceRecord {
                 device_id: "desk-expired".to_owned(),
                 display_name: "Desk Expired".to_owned(),
-                public_key: valid_pk,
+                public_key: test_public_key(3),
                 enrolled_at_epoch_secs: 1000,
                 trust_expires_at_epoch_secs: 1500,
                 managed: true,
@@ -951,7 +957,7 @@ mod tests {
             .add(TrustedDeviceRecord {
                 device_id: "desk-offline".to_owned(),
                 display_name: "Desk Offline".to_owned(),
-                public_key: valid_pk,
+                public_key: test_public_key(4),
                 enrolled_at_epoch_secs: 1000,
                 trust_expires_at_epoch_secs: 2000,
                 managed: true,
