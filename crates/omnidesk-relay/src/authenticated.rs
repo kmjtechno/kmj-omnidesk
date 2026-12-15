@@ -457,6 +457,74 @@ mod tests {
         assert!(state.bind("A", "B", token, server).is_err());
     }
 
+    fn send_signed_request(
+        mut stream: &TcpStream,
+        signer: &SigningKey,
+        id: &str,
+        request: &str,
+    ) -> Vec<u8> {
+        let challenge = read_signal_frame(stream).expect("challenge");
+        let challenge: serde_json::Value =
+            serde_json::from_slice(&challenge).expect("challenge JSON");
+        assert_eq!(challenge["protocol"], "kmj.omnidesk.relay.pilot.v1");
+        let nonce = decode_fixed::<32>(challenge["nonce_b64"].as_str().expect("nonce"))
+            .expect("canonical nonce");
+        let envelope = serde_json::json!({
+            "device_id": id,
+            "request_json": request,
+            "signature_b64": STANDARD.encode(signer.sign(&proof_message(&nonce, id, request)).to_bytes()),
+        });
+        let mut bytes = serde_json::to_vec(&envelope).expect("envelope");
+        bytes.push(b'\n');
+        stream.write_all(&bytes).expect("request");
+        bytes
+    }
+
+    #[test]
+    fn wire_register_lookup_and_replayed_proof() {
+        let (policy, a, b) = fixture();
+        let state = PilotState::default();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                for _ in 0..3 {
+                    let (stream, _) = listener.accept().expect("accept");
+                    handle(&stream, &policy, &state);
+                }
+            });
+            let register = TcpStream::connect(address).expect("register");
+            let proof = send_signed_request(
+                &register,
+                &a,
+                "A",
+                r#"{"type":"register","listen_port":21118,"lan_ip":null}"#,
+            );
+            let response = read_signal_frame(&register).expect("register response");
+            assert!(matches!(
+                serde_json::from_slice::<SignalResponse>(&response).expect("response JSON"),
+                SignalResponse::Registered { .. }
+            ));
+
+            let lookup = TcpStream::connect(address).expect("lookup");
+            send_signed_request(&lookup, &b, "B", r#"{"type":"lookup","peer_id":"A"}"#);
+            let response = read_signal_frame(&lookup).expect("lookup response");
+            let response =
+                serde_json::from_slice::<serde_json::Value>(&response).expect("response JSON");
+            assert_eq!(response["device_id"], "A");
+
+            let mut replay = TcpStream::connect(address).expect("replay");
+            read_signal_frame(&replay).expect("fresh challenge");
+            replay.write_all(&proof).expect("replayed proof");
+            let response = read_signal_frame(&replay).expect("replay response");
+            assert!(matches!(
+                serde_json::from_slice::<SignalResponse>(&response).expect("response JSON"),
+                SignalResponse::Error { .. }
+            ));
+            worker.join().expect("server");
+        });
+    }
+
     #[test]
     fn non_loopback_is_rejected_before_policy_read() {
         assert_eq!(
