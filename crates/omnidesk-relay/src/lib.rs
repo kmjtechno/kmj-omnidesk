@@ -8,9 +8,12 @@
 
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::{Arc, Mutex},
+    io::{Read, Write},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +21,11 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 const MAX_LINE_BYTES: usize = 2048;
+const MAX_REGISTRATIONS: usize = 1024;
+const MAX_WAITING_RELAYS: usize = 64;
+const MAX_WORKERS: usize = 24;
+const SIGNAL_DEADLINE: Duration = Duration::from_secs(10);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const REGISTRATION_TTL: Duration = Duration::from_secs(120);
 const RELAY_WAIT_TTL: Duration = Duration::from_secs(30);
 
@@ -85,22 +93,47 @@ impl RelayState {
         observed_ip: &str,
         listen_port: u16,
         lan_ip: Option<String>,
-    ) {
-        let observed_addr = format!("{observed_ip}:{listen_port}");
-        let lan_addr = lan_ip.map(|ip| format!("{ip}:{listen_port}"));
-        if let Ok(mut guard) = self.peers.lock() {
-            let now = Instant::now();
-            guard.retain(|_, entry| now.duration_since(entry.updated_at) <= REGISTRATION_TTL);
-            guard.insert(
-                device_id,
-                PeerRegistration {
-                    public_key_b64,
-                    observed_addr,
-                    lan_addr,
-                    updated_at: now,
-                },
-            );
+    ) -> bool {
+        let Ok(ip) = observed_ip.parse::<IpAddr>() else {
+            return false;
+        };
+        if device_id.is_empty() || device_id.len() > 96
+            || !device_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || public_key_b64.is_empty() || public_key_b64.len() > 256 || listen_port == 0
+        {
+            return false;
         }
+        let lan_addr = match lan_ip {
+            Some(value) => match value.parse::<IpAddr>() {
+                Ok(ip) => Some(SocketAddr::new(ip, listen_port).to_string()),
+                Err(_) => return false,
+            },
+            None => None,
+        };
+        let observed_addr = SocketAddr::new(ip, listen_port).to_string();
+        let Ok(mut guard) = self.peers.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        guard.retain(|_, entry| now.duration_since(entry.updated_at) <= REGISTRATION_TTL);
+        if let Some(existing) = guard.get(&device_id) {
+            // This is collision protection, not proof of device-key possession.
+            if existing.public_key_b64 != public_key_b64 {
+                return false;
+            }
+        } else if guard.len() >= MAX_REGISTRATIONS {
+            return false;
+        }
+        guard.insert(
+            device_id,
+            PeerRegistration {
+                public_key_b64,
+                observed_addr,
+                lan_addr,
+                updated_at: now,
+            },
+        );
+        true
     }
 
     /// Looks up a registered peer by its Device ID.
@@ -123,19 +156,52 @@ impl RelayState {
             })
     }
 
-    fn take_or_park_relay(&self, token: String, stream: TcpStream) -> Option<TcpStream> {
+    fn sweep_expired(&self) {
+        let now = Instant::now();
+        if let Ok(mut peers) = self.peers.lock() {
+            peers.retain(|_, entry| now.duration_since(entry.updated_at) <= REGISTRATION_TTL);
+        }
+        if let Ok(mut waiting) = self.waiting_relay.lock() {
+            waiting.retain(|_, (_, ts)| now.duration_since(*ts) <= RELAY_WAIT_TTL);
+        }
+    }
+
+    fn take_or_park_relay(
+        &self,
+        token: String,
+        stream: TcpStream,
+    ) -> Result<Option<TcpStream>, TcpStream> {
         let Ok(mut guard) = self.waiting_relay.lock() else {
-            return None;
+            return Err(stream);
         };
         let now = Instant::now();
         guard.retain(|_, (_, ts)| now.duration_since(*ts) <= RELAY_WAIT_TTL);
         if let Some((peer_stream, _)) = guard.remove(&token) {
-            Some(peer_stream)
+            Ok(Some(peer_stream))
+        } else if guard.len() >= MAX_WAITING_RELAYS {
+            Err(stream)
         } else {
             guard.insert(token, (stream, now));
-            None
+            Ok(None)
         }
     }
+}
+
+struct WorkerPermit(Arc<AtomicUsize>);
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn acquire_worker(active: &Arc<AtomicUsize>) -> Option<WorkerPermit> {
+    active
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_WORKERS).then_some(count + 1)
+        })
+        .ok()
+        .map(|_| WorkerPermit(Arc::clone(active)))
 }
 
 /// Runs the signaling + blind relay TCP server until the listener is closed.
@@ -145,12 +211,28 @@ impl RelayState {
 pub fn run_server(bind_addr: &str) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
     let state = Arc::new(RelayState::new());
+    let active = Arc::new(AtomicUsize::new(0));
+    let weak_state = Arc::downgrade(&state);
+    thread::Builder::new().spawn(move || {
+        loop {
+            thread::sleep(SWEEP_INTERVAL);
+            let Some(state) = weak_state.upgrade() else {
+                break;
+            };
+            state.sweep_expired();
+        }
+    })?;
     for incoming in listener.incoming() {
         let Ok(stream) = incoming else {
             continue;
         };
+        let Some(permit) = acquire_worker(&active) else {
+            // No new worker or retained connection when admission is full.
+            continue;
+        };
         let state = Arc::clone(&state);
-        thread::spawn(move || {
+        let _ = thread::Builder::new().spawn(move || {
+            let _permit = permit;
             handle_client(stream, &state);
         });
     }
@@ -165,22 +247,10 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let Ok(cloned) = stream.try_clone() else {
+    let Ok(line) = read_signal_frame(&stream) else {
         return;
     };
-    let mut reader = BufReader::new(cloned);
-    let mut line = String::new();
-    let Ok(read_len) = reader
-        .by_ref()
-        .take(MAX_LINE_BYTES as u64)
-        .read_line(&mut line)
-    else {
-        return;
-    };
-    if read_len == 0 || line.trim().is_empty() {
-        return;
-    }
-    let Ok(request) = serde_json::from_str::<SignalRequest>(line.trim()) else {
+    let Ok(request) = serde_json::from_slice::<SignalRequest>(&line) else {
         let _ = write_response(
             &stream,
             &SignalResponse::Error {
@@ -207,32 +277,77 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
                 return;
             }
             let observed_ip = peer_addr.ip().to_string();
-            state.register(device_id, public_key_b64, &observed_ip, listen_port, lan_ip);
-            let _ = write_response(&stream, &SignalResponse::Registered { observed_ip });
+            let response = if state.register(
+                device_id, public_key_b64, &observed_ip, listen_port, lan_ip,
+            ) {
+                SignalResponse::Registered { observed_ip }
+            } else {
+                SignalResponse::Error {
+                    message: "registration rejected".to_owned(),
+                }
+            };
+            let _ = write_response(&stream, &response);
         }
         SignalRequest::Lookup { device_id } => {
             let response = state.lookup(&device_id);
             let _ = write_response(&stream, &response);
         }
         SignalRequest::RelayBind { session_token } => {
-            if session_token.len() < 16 {
+            if !(16..=128).contains(&session_token.len())
+                || !session_token.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                })
+            {
                 let _ = write_response(
                     &stream,
                     &SignalResponse::Error {
-                        message: "session_token too short".to_owned(),
+                        message: "invalid session_token".to_owned(),
                     },
                 );
                 return;
             }
-            if let Some(peer_stream) = state.take_or_park_relay(session_token, stream) {
-                let _ = write_response(&peer_stream, &SignalResponse::RelayPaired);
-                if let Ok(local_stream) = reader.into_inner().try_clone() {
-                    let _ = write_response(&local_stream, &SignalResponse::RelayPaired);
-                    bridge_streams(&peer_stream, &local_stream);
+            let Ok(park_stream) = stream.try_clone() else {
+                return;
+            };
+            match state.take_or_park_relay(session_token, park_stream) {
+                Ok(Some(peer_stream)) => {
+                    if write_response(&peer_stream, &SignalResponse::RelayPaired).is_ok()
+                        && write_response(&stream, &SignalResponse::RelayPaired).is_ok()
+                    {
+                        bridge_streams(&peer_stream, &stream);
+                    }
+                }
+                Ok(None) => {}
+                Err(rejected) => {
+                    let _ = write_response(&rejected, &SignalResponse::Error {
+                        message: "relay capacity unavailable".to_owned(),
+                    });
                 }
             }
         }
     }
+}
+
+// Read exactly one newline-delimited frame. Avoid buffering bytes that
+// belong to the subsequent opaque relay stream. The deadline is absolute,
+// not a per-byte idle timeout that can be prolonged by a slow sender.
+fn read_signal_frame(mut stream: &TcpStream) -> std::io::Result<Vec<u8>> {
+    let deadline = Instant::now() + SIGNAL_DEADLINE;
+    let mut frame = Vec::with_capacity(MAX_LINE_BYTES);
+    let mut byte = [0_u8; 1];
+    for _ in 0..MAX_LINE_BYTES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        }
+        stream.set_read_timeout(Some(remaining))?;
+        stream.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            return Ok(frame);
+        }
+        frame.push(byte[0]);
+    }
+    Err(std::io::Error::from(std::io::ErrorKind::InvalidData))
 }
 
 fn write_response(mut stream: &TcpStream, response: &SignalResponse) -> std::io::Result<()> {
@@ -276,17 +391,18 @@ pub fn format_addr(addr: SocketAddr) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
 
     #[test]
     fn register_and_lookup_returns_observed_and_lan_endpoints() {
         let state = RelayState::new();
-        state.register(
+        assert!(state.register(
             "KMJ-111-222-333".to_owned(),
             "pub_key_b64".to_owned(),
             "203.0.113.10",
             21118,
             Some("192.168.1.50".to_owned()),
-        );
+        ));
         assert_eq!(
             state.lookup("KMJ-111-222-333"),
             SignalResponse::PeerInfo {
@@ -297,6 +413,52 @@ mod tests {
             }
         );
         assert_eq!(state.lookup("KMJ-999-999-999"), SignalResponse::NotFound);
+    }
+
+    #[test]
+    fn worker_capacity_is_bounded_and_reclaimed() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let mut permits = (0..MAX_WORKERS)
+            .map(|_| acquire_worker(&active).expect("permit"))
+            .collect::<Vec<_>>();
+        assert!(acquire_worker(&active).is_none());
+        permits.pop();
+        assert!(acquire_worker(&active).is_some());
+    }
+
+    #[test]
+    fn registration_capacity_and_conflicting_key_are_rejected() {
+        let state = RelayState::new();
+        for index in 0..MAX_REGISTRATIONS {
+            assert!(state.register(
+                format!("KMJ-{index}"),
+                "same-key".to_owned(),
+                "127.0.0.1",
+                21118,
+                None,
+            ));
+        }
+        assert!(!state.register(
+            "KMJ-overflow".to_owned(), "same-key".to_owned(), "127.0.0.1", 21118, None,
+        ));
+        assert!(!state.register(
+            "KMJ-0".to_owned(), "other-key".to_owned(), "127.0.0.1", 21118, None,
+        ));
+        assert!(state.register(
+            "KMJ-0".to_owned(), "same-key".to_owned(), "127.0.0.1", 21119, None,
+        ));
+    }
+
+    #[test]
+    fn frame_reader_does_not_consume_following_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client = TcpStream::connect(listener.local_addr().expect("addr")).expect("client");
+        let (mut server, _) = listener.accept().expect("accept");
+        client.write_all(b"{}\nopaque").expect("write");
+        assert_eq!(read_signal_frame(&server).expect("frame"), b"{}");
+        let mut payload = [0_u8; 6];
+        server.read_exact(&mut payload).expect("payload");
+        assert_eq!(&payload, b"opaque");
     }
 
     #[test]
