@@ -605,7 +605,9 @@ fn spawn_signal_registration(identity: &DeviceIdentity) {
     let _ = std::thread::Builder::new()
         .name("omnidesk-signal-register".to_owned())
         .spawn(move || {
-            let server = crate::remote_session::SignalClient::server_addr();
+            let Some(server) = crate::remote_session::SignalClient::server_addr() else {
+                return;
+            };
             let req = crate::remote_session::SignalRequest::Register {
                 device_id,
                 public_key_b64,
@@ -629,7 +631,7 @@ fn resolve_target_endpoint(expected_host_id: &str) -> Option<std::net::SocketAdd
                 .and_then(|address| address.parse().ok())
         })
         .or_else(|| {
-            let server = crate::remote_session::SignalClient::server_addr();
+            let server = crate::remote_session::SignalClient::server_addr()?;
             match crate::remote_session::SignalClient::exchange(
                 &server,
                 &crate::remote_session::SignalRequest::Lookup {

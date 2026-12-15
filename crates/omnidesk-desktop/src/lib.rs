@@ -1071,6 +1071,7 @@ pub const fn controls_for(view: PrimaryView) -> &'static [AccessibleControl] {
 }
 
 /// Select a current visible diagnostic peer without granting transport control.
+#[cfg(any(windows, test))]
 #[must_use]
 pub(crate) fn prepare_native_peer_selection(
     shell: &mut ProductShell,
