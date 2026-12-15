@@ -247,6 +247,7 @@ impl FrameReassembler {
 }
 
 /// Applies an authorized remote input message onto the local Windows desktop.
+#[cfg(windows)]
 #[must_use]
 pub fn apply_remote_input(msg: &WireMessage) -> bool {
     match *msg {
@@ -259,6 +260,13 @@ pub fn apply_remote_input(msg: &WireMessage) -> bool {
         }
         WireMessage::ScreenChunk { .. } | WireMessage::Disconnect => false,
     }
+}
+
+/// Remote input is unavailable on non-Windows hosts.
+#[cfg(not(windows))]
+#[must_use]
+pub const fn apply_remote_input(_msg: &WireMessage) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
