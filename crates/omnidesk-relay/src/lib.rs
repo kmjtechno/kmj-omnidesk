@@ -297,19 +297,14 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
                 return;
             }
             let observed_ip = peer_addr.ip().to_string();
-            let response = if state.register(
-                device_id,
-                public_key_b64,
-                &observed_ip,
-                listen_port,
-                lan_ip,
-            ) {
-                SignalResponse::Registered { observed_ip }
-            } else {
-                SignalResponse::Error {
-                    message: "registration rejected".to_owned(),
-                }
-            };
+            let response =
+                if state.register(device_id, public_key_b64, &observed_ip, listen_port, lan_ip) {
+                    SignalResponse::Registered { observed_ip }
+                } else {
+                    SignalResponse::Error {
+                        message: "registration rejected".to_owned(),
+                    }
+                };
             let _ = write_response(&stream, &response);
         }
         SignalRequest::Lookup { device_id } => {
