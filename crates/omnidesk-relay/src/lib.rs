@@ -86,6 +86,8 @@ impl RelayState {
     }
 
     /// Registers or refreshes a peer's signaling metadata.
+    /// Returns false for invalid input, conflicting identity or full capacity.
+    #[must_use]
     pub fn register(
         &self,
         device_id: String,
@@ -97,18 +99,24 @@ impl RelayState {
         let Ok(ip) = observed_ip.parse::<IpAddr>() else {
             return false;
         };
-        if device_id.is_empty() || device_id.len() > 96
-            || !device_id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-            || public_key_b64.is_empty() || public_key_b64.len() > 256 || listen_port == 0
+        if device_id.is_empty()
+            || device_id.len() > 96
+            || !device_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || public_key_b64.is_empty()
+            || public_key_b64.len() > 256
+            || listen_port == 0
         {
             return false;
         }
-        let lan_addr = match lan_ip {
-            Some(value) => match value.parse::<IpAddr>() {
-                Ok(ip) => Some(SocketAddr::new(ip, listen_port).to_string()),
-                Err(_) => return false,
-            },
-            None => None,
+        let lan_addr = if let Some(value) = lan_ip {
+            let Ok(lan_address) = value.parse::<IpAddr>() else {
+                return false;
+            };
+            Some(SocketAddr::new(lan_address, listen_port).to_string())
+        } else {
+            None
         };
         let observed_addr = SocketAddr::new(ip, listen_port).to_string();
         let Ok(mut guard) = self.peers.lock() else {
@@ -207,9 +215,19 @@ fn acquire_worker(active: &Arc<AtomicUsize>) -> Option<WorkerPermit> {
 /// Runs the signaling + blind relay TCP server until the listener is closed.
 ///
 /// # Errors
-/// Returns an `std::io::Error` if binding `bind_addr` fails.
+/// Rejects non-loopback or invalid addresses; returns an I/O error on bind
+/// or worker initialization failure. Public transport is not yet admitted.
 pub fn run_server(bind_addr: &str) -> std::io::Result<()> {
-    let listener = TcpListener::bind(bind_addr)?;
+    let address = bind_addr
+        .parse::<SocketAddr>()
+        .map_err(std::io::Error::other)?;
+    if !address.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "public relay transport is not qualified",
+        ));
+    }
+    let listener = TcpListener::bind(address)?;
     let state = Arc::new(RelayState::new());
     let active = Arc::new(AtomicUsize::new(0));
     let weak_state = Arc::downgrade(&state);
@@ -278,7 +296,11 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
             }
             let observed_ip = peer_addr.ip().to_string();
             let response = if state.register(
-                device_id, public_key_b64, &observed_ip, listen_port, lan_ip,
+                device_id,
+                public_key_b64,
+                &observed_ip,
+                listen_port,
+                lan_ip,
             ) {
                 SignalResponse::Registered { observed_ip }
             } else {
@@ -294,9 +316,9 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
         }
         SignalRequest::RelayBind { session_token } => {
             if !(16..=128).contains(&session_token.len())
-                || !session_token.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
-                })
+                || !session_token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
             {
                 let _ = write_response(
                     &stream,
@@ -319,9 +341,12 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
                 }
                 Ok(None) => {}
                 Err(rejected) => {
-                    let _ = write_response(&rejected, &SignalResponse::Error {
-                        message: "relay capacity unavailable".to_owned(),
-                    });
+                    let _ = write_response(
+                        &rejected,
+                        &SignalResponse::Error {
+                            message: "relay capacity unavailable".to_owned(),
+                        },
+                    );
                 }
             }
         }
@@ -422,7 +447,7 @@ mod tests {
             .map(|_| acquire_worker(&active).expect("permit"))
             .collect::<Vec<_>>();
         assert!(acquire_worker(&active).is_none());
-        permits.pop();
+        drop(permits.pop());
         assert!(acquire_worker(&active).is_some());
     }
 
@@ -439,13 +464,72 @@ mod tests {
             ));
         }
         assert!(!state.register(
-            "KMJ-overflow".to_owned(), "same-key".to_owned(), "127.0.0.1", 21118, None,
+            "KMJ-overflow".to_owned(),
+            "same-key".to_owned(),
+            "127.0.0.1",
+            21118,
+            None,
         ));
         assert!(!state.register(
-            "KMJ-0".to_owned(), "other-key".to_owned(), "127.0.0.1", 21118, None,
+            "KMJ-0".to_owned(),
+            "other-key".to_owned(),
+            "127.0.0.1",
+            21118,
+            None,
         ));
         assert!(state.register(
-            "KMJ-0".to_owned(), "same-key".to_owned(), "127.0.0.1", 21119, None,
+            "KMJ-0".to_owned(),
+            "same-key".to_owned(),
+            "127.0.0.1",
+            21119,
+            None,
+        ));
+    }
+
+    #[test]
+    fn public_bind_is_denied_before_listening() {
+        for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+            assert_eq!(
+                run_server(address)
+                    .expect_err("public listener denied")
+                    .kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+        }
+    }
+
+    #[test]
+    fn pending_relay_capacity_is_bounded_and_expired_entries_reclaimed() {
+        let state = RelayState::new();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _client = TcpStream::connect(listener.local_addr().expect("addr")).expect("client");
+        let (server, _) = listener.accept().expect("accept");
+        for index in 0..MAX_WAITING_RELAYS {
+            assert!(matches!(
+                state.take_or_park_relay(
+                    format!("token-{index}"),
+                    server.try_clone().expect("clone"),
+                ),
+                Ok(None)
+            ));
+        }
+        assert!(
+            state
+                .take_or_park_relay("overflow".to_owned(), server.try_clone().expect("clone"))
+                .is_err()
+        );
+        {
+            let mut waiting = state.waiting_relay.lock().expect("waiting");
+            let expired = Instant::now() - RELAY_WAIT_TTL - Duration::from_secs(1);
+            for (_, timestamp) in waiting.values_mut() {
+                *timestamp = expired;
+            }
+        }
+        state.sweep_expired();
+        assert!(state.waiting_relay.lock().expect("waiting").is_empty());
+        assert!(matches!(
+            state.take_or_park_relay("new".to_owned(), server),
+            Ok(None)
         ));
     }
 
