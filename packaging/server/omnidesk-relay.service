@@ -1,0 +1,19 @@
+[Unit]
+Description=KMJ OmniDesk Signaling and Blind Encrypted Relay Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=OMNIDESK_RELAY_BIND=0.0.0.0:21116
+ExecStart=/usr/local/bin/omnidesk-relay
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
