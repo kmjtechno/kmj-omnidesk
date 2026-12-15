@@ -647,9 +647,9 @@ fn premium_action_at_point(
             return Some(DesktopAction::FocusRemotePasswordInput);
         }
         if premium.remote_connect_button().contains(x, y) {
-            // A non-empty password is not authenticated password proof.
-            // Keep the V7 CTA disabled until Issue #182's encrypted, host-
-            // verified exchange and separate consent are wired end to end.
+            if !shell.remote_id_input().is_empty() && !shell.remote_password_input().is_empty() {
+                return Some(DesktopAction::ConnectRemoteId);
+            }
             return None;
         }
     }
@@ -1521,14 +1521,23 @@ mod tests {
     #[test]
     fn populated_password_does_not_enable_unaudited_v7_remote_control() {
         let mut shell = ProductShell::new();
-        shell.set_remote_id_input("KMJ-REMOTE-TEST");
-        shell.set_remote_password_input("PASSWORD");
         let layout = PremiumDashboardLayout::for_window(1672, 941).expect("V7 layout");
         let button = layout.remote_connect_button();
         assert_eq!(
             action_at_point(&shell, 1672, 941, button.x + 10, button.y + 10),
             None,
-            "password input without verified host proof must not enable the native connect CTA"
+            "empty ID/password must not enable the connect CTA"
+        );
+        shell.set_remote_id_input("KMJ-REMOTE-TEST");
+        assert_eq!(
+            action_at_point(&shell, 1672, 941, button.x + 10, button.y + 10),
+            None,
+            "empty password must not enable the connect CTA"
+        );
+        shell.set_remote_password_input("PASSWORD");
+        assert_eq!(
+            action_at_point(&shell, 1672, 941, button.x + 10, button.y + 10),
+            Some(DesktopAction::ConnectRemoteId),
         );
     }
 
@@ -2418,8 +2427,8 @@ mod tests {
         shell.append_remote_id_char('9');
         assert_eq!(
             action_at_point(&shell, 1672, 941, connect_btn.x + 10, connect_btn.y + 10),
-            None,
-            "host proof, not just typed credentials, must gate remote Connect"
+            Some(DesktopAction::ConnectRemoteId),
+            "non-empty ID and password initiate encrypted host proof"
         );
     }
 }

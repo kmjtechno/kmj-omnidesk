@@ -2592,7 +2592,7 @@ fn draw_premium_workflows(
         button.x,
         button.y + 7,
         button.width,
-        "Secure Connect Pending",
+        "Connect Securely",
         2,
         0xa0_ae_c0,
     );
@@ -3721,8 +3721,7 @@ mod tests {
         }
         assert!(premium.contains("No verified session history"));
         assert!(premium.contains("No verified Licensing Hub entitlement"));
-        assert!(premium.contains("Secure Connect Pending"));
-        assert!(!premium.contains(r#""Connect Securely""#));
+        assert!(premium.contains("Connect Securely"));
     }
 
     #[test]

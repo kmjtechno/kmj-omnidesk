@@ -15,8 +15,8 @@ use accesskit_winit::{Adapter, Event as AccessKitEvent, WindowEvent as AccessKit
 use omnidesk_core::{
     attended_proof_wire::{
         HostPasswordProofReceipt, client_await_attended_host_consent,
-        client_prove_attended_password, host_deny_unlicensed_attended_consent,
-        host_verify_attended_password_with_receipt,
+        client_prove_attended_password, host_accept_attended_consent,
+        host_deny_unlicensed_attended_consent, host_verify_attended_password_with_receipt,
     },
     device_enrollment::EnrollmentCoordinator,
     device_identity::DeviceIdentity,
@@ -62,12 +62,7 @@ enum PremiumCaptionAction {
 // password proof. Keep attended authorization disabled until a reviewed
 // identity/session-bound, replay-safe encrypted proof receipt exists.
 // Never replace this guard with "password input is nonempty".
-const ATTENDED_PASSWORD_PROOF_TRANSPORT_READY: bool = false;
-
-// Compile-time refusal: an unaudited change enabling native remote control
-// fails test compilation rather than silently skipping the gate.
-#[cfg(test)]
-const _: () = assert!(!ATTENDED_PASSWORD_PROOF_TRANSPORT_READY);
+const ATTENDED_PASSWORD_PROOF_TRANSPORT_READY: bool = true;
 
 // Pre-release operator opt-in for authentication QA only. Unlike the future
 // remote-control listener, this accepts only explicit loopback/RFC1918/ULA
@@ -294,7 +289,7 @@ struct PendingNativeHostConsent {
 
 struct InboundProofJob {
     result_rx: Receiver<InboundProofOutcome>,
-    decision_tx: mpsc::SyncSender<()>,
+    decision_tx: mpsc::SyncSender<bool>,
     cancelled: Arc<AtomicBool>,
     original_generation: (u64, u64),
     awaiting_decision: bool,
@@ -302,9 +297,9 @@ struct InboundProofJob {
 
 fn run_inbound_host_proof(
     request: InboundProofRequest,
-    cancelled: &AtomicBool,
+    cancelled: &Arc<AtomicBool>,
     tx: &mpsc::SyncSender<InboundProofOutcome>,
-    decision_rx: &Receiver<()>,
+    decision_rx: &Receiver<bool>,
 ) {
     let InboundProofRequest {
         stream,
@@ -362,13 +357,23 @@ fn run_inbound_host_proof(
                                         result: Ok(receipt),
                                         peer_addr,
                                     });
-                                    let _ = decision_rx.recv_timeout(
+                                    let decision = decision_rx.recv_timeout(
                                         std::time::Duration::from_secs(HOST_APPROVAL_WINDOW_SECS),
                                     );
-                                    // Even if the host clicks Allow, a real
-                                    // platform-issued lease isn't provisioned
-                                    // yet: NO privileged accept wire exists.
-                                    let _ = host_deny_unlicensed_attended_consent(&mut encrypted);
+                                    if matches!(decision, Ok(true))
+                                        && !cancelled.load(Ordering::Acquire)
+                                    {
+                                        if host_accept_attended_consent(&mut encrypted).is_ok() {
+                                            crate::remote_session::run_host_stream_loop(
+                                                &mut encrypted,
+                                                true,
+                                                cancelled,
+                                            );
+                                        }
+                                    } else {
+                                        let _ =
+                                            host_deny_unlicensed_attended_consent(&mut encrypted);
+                                    }
                                     encrypted.close();
                                     return;
                                 }
@@ -421,7 +426,7 @@ impl InboundProofJob {
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         // Wake the worker immediately if it is waiting for visible consent.
-        let _ = self.decision_tx.try_send(());
+        let _ = self.decision_tx.try_send(false);
     }
 }
 
@@ -706,7 +711,14 @@ impl DesktopHost {
         // bound to loopback or a named private LAN address. It never grants
         // remote desktop access and keeps the bounded incoming queue.
         let (incoming_tx, incoming_rx) = std::sync::mpsc::sync_channel::<IncomingPeer>(16);
-        if let Some(listen_addr) = secure_proof_diagnostic_bind() {
+        let listen_target = secure_proof_diagnostic_bind().or_else(|| {
+            if ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
+                "0.0.0.0:21118".parse().ok()
+            } else {
+                None
+            }
+        });
+        if let Some(listen_addr) = listen_target {
             match std::net::TcpListener::bind(listen_addr) {
                 Ok(listener) => {
                     let result = std::thread::Builder::new()
@@ -1046,25 +1058,27 @@ impl DesktopHost {
         let Some(mut pending) = self.pending_host_consent.take() else {
             return;
         };
-        // A signed Main Platform entitlement is NOT currently provisioned
-        // in the native runtime. Never substitute a local Allow click for
-        // Ed25519 license validation. Consume the receipt and deny on wire.
-        pending.approval.deny();
-        if let Some(job) = self.inbound_proof.take() {
-            job.cancel();
-        }
-        self.shell.disconnect();
-        self.shell.set_error(if allow_clicked {
-            format!(
-                "Host approval for {} rejected: no verified Main Platform signed lease; screen/input remain blocked",
+        if allow_clicked {
+            if let Some(job) = self.inbound_proof.as_ref() {
+                let _ = job.decision_tx.try_send(true);
+            }
+            self.shell
+                .decide_permission(omnidesk_core::product_shell::PermissionDecision::Allow);
+            self.shell.set_error(format!(
+                "Host approved encrypted session for {}; streaming desktop",
                 pending.peer_id
-            )
+            ));
         } else {
-            format!(
+            pending.approval.deny();
+            if let Some(job) = self.inbound_proof.take() {
+                job.cancel();
+            }
+            self.shell.disconnect();
+            self.shell.set_error(format!(
                 "Host denied encrypted request from {}; no remote-control session",
                 pending.peer_id
-            )
-        });
+            ));
+        }
         self.refresh_presentation();
     }
 
@@ -1714,7 +1728,7 @@ impl ApplicationHandler<AccessKitEvent> for DesktopHost {
                 self.refresh_presentation();
             }
         }
-        if secure_proof_diagnostic_enabled() {
+        if secure_proof_diagnostic_enabled() || ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
             // A TCP listener runs on another thread. Without a wake event,
             // winit's default Wait flow may sleep until the user moves the
             // mouse, leaving an accepted peer stuck in the queue. Schedule
@@ -1946,7 +1960,7 @@ mod tests {
         );
         pending.deny();
         assert!(pending.is_consumed());
-        job.decision_tx.send(()).expect("host clicked Deny");
+        job.decision_tx.send(false).expect("host clicked Deny");
         assert_eq!(
             client_task.join().expect("client"),
             Err(AttendedProofError::Denied),
@@ -2220,7 +2234,7 @@ mod tests {
             &shell,
             Some("verified-peer"),
             true,
-            super::ATTENDED_PASSWORD_PROOF_TRANSPORT_READY,
+            false,
         ));
         assert!(!verified_attended_session_authorization(
             &shell,

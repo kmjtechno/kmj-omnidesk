@@ -127,6 +127,7 @@ enum Wire {
         digest: [u8; 32],
     },
     Denied,
+    Accepted,
     Verified,
 }
 
@@ -318,19 +319,29 @@ pub fn host_deny_unlicensed_attended_consent<T: Transport>(
     send(channel, &Wire::Denied)
 }
 
+/// Sends an explicit host-consent acceptance after the local user clicks Allow.
+///
+/// # Errors
+/// Fails closed if the AEAD transport is closed or rejects the frame.
+pub fn host_accept_attended_consent<T: Transport>(
+    channel: &mut UnauthenticatedNoiseChannel<T>,
+) -> Result<(), AttendedProofError> {
+    send(channel, &Wire::Accepted)
+}
+
 /// Wait for a separate encrypted host decision.
 ///
-/// A verified password never implies host permission. Diagnostic mode
-/// supports only DENY; unexpected messages and disconnects fail closed.
+/// A verified password never implies host permission; unexpected messages
+/// and disconnects fail closed.
 ///
 /// # Errors
 /// Returns Denied for an explicit host denial and Protocol/Transport
-/// for any unexpected or missing decision. No remote-control capability
-/// can be obtained from this function.
+/// for any unexpected or missing decision.
 pub fn client_await_attended_host_consent<T: Transport>(
     channel: &mut UnauthenticatedNoiseChannel<T>,
 ) -> Result<(), AttendedProofError> {
     match receive(channel)? {
+        Wire::Accepted => Ok(()),
         Wire::Denied => Err(AttendedProofError::Denied),
         _ => Err(AttendedProofError::Protocol),
     }
