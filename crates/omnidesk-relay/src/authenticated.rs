@@ -28,8 +28,39 @@ const DOMAIN: &[u8] = b"KMJ-OMNIDESK-RELAY-PILOT-v1\0";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
+    #[serde(deserialize_with = "unique_devices")]
     devices: HashMap<String, String>,
     pairs: Vec<[String; 2]>,
+}
+
+fn unique_devices<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct UniqueDevices;
+
+    impl<'de> serde::de::Visitor<'de> for UniqueDevices {
+        type Value = HashMap<String, String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a bounded map of unique enrolled device IDs")
+        }
+
+        fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut devices = HashMap::new();
+            while let Some((id, key)) = access.next_entry::<String, String>()? {
+                if devices.len() >= MAX_DEVICES || devices.insert(id, key).is_some() {
+                    return Err(serde::de::Error::custom("invalid device enrollment map"));
+                }
+            }
+            Ok(devices)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueDevices)
 }
 
 struct Policy {
@@ -401,6 +432,17 @@ mod tests {
             a,
             b,
         )
+    }
+
+    #[test]
+    fn duplicate_device_enrollment_is_rejected() {
+        let (_, a, b) = fixture();
+        let key_a = STANDARD.encode(a.verifying_key().to_bytes());
+        let key_b = STANDARD.encode(b.verifying_key().to_bytes());
+        let duplicate = format!(
+            r#"{{"devices":{{"A":"{key_a}","A":"{key_b}"}},"pairs":[]}}"#
+        );
+        assert!(Policy::parse(duplicate.as_bytes()).is_err());
     }
 
     #[test]
