@@ -596,6 +596,31 @@ fn copy_to_clipboard(text: &str) -> bool {
     written && completed
 }
 
+fn read_from_clipboard() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let powershell = std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let output = std::process::Command::new(powershell)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
 impl DesktopHost {
     fn new(
         context: Context<OwnedDisplayHandle>,
@@ -1523,9 +1548,19 @@ impl ApplicationHandler<AccessKitEvent> for DesktopHost {
                         _ => {}
                     }
                     if let Some(text) = &event.text {
-                        for c in text.chars() {
-                            if !c.is_control() {
-                                self.shell.append_remote_id_char(c);
+                        if text.contains('\u{16}') {
+                            if let Some(pasted) = read_from_clipboard() {
+                                for c in pasted.trim().chars() {
+                                    if !c.is_control() {
+                                        self.shell.append_remote_id_char(c);
+                                    }
+                                }
+                            }
+                        } else {
+                            for c in text.chars() {
+                                if !c.is_control() {
+                                    self.shell.append_remote_id_char(c);
+                                }
                             }
                         }
                         self.refresh_presentation();
@@ -1551,9 +1586,19 @@ impl ApplicationHandler<AccessKitEvent> for DesktopHost {
                         _ => {}
                     }
                     if let Some(text) = &event.text {
-                        for c in text.chars() {
-                            if !c.is_control() {
-                                self.shell.append_remote_password_char(c);
+                        if text.contains('\u{16}') {
+                            if let Some(pasted) = read_from_clipboard() {
+                                for c in pasted.trim().chars() {
+                                    if !c.is_control() {
+                                        self.shell.append_remote_password_char(c);
+                                    }
+                                }
+                            }
+                        } else {
+                            for c in text.chars() {
+                                if !c.is_control() {
+                                    self.shell.append_remote_password_char(c);
+                                }
                             }
                         }
                         self.refresh_presentation();
