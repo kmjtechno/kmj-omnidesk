@@ -112,9 +112,9 @@ impl ManagedRelay {
                 (1..=63).contains(&label.len())
                     && !label.starts_with('-')
                     && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                    && label.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    })
             })
         {
             return Err(invalid());
@@ -278,7 +278,11 @@ impl ManagedRelayStream {
         Ok(())
     }
 
-    fn await_ready(&mut self, role: JoinRole, should_continue: &impl Fn() -> bool) -> io::Result<()> {
+    fn await_ready(
+        &mut self,
+        role: JoinRole,
+        should_continue: &impl Fn() -> bool,
+    ) -> io::Result<()> {
         let mut status = [0; 4];
         self.read_join_bytes(&mut status, IO_LIMIT, should_continue)?;
         let first = decode_status(&status, role, false)
