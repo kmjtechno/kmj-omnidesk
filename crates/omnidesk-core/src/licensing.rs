@@ -313,7 +313,7 @@ impl SignatureVerifier for Ed25519SignatureVerifier {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LicenseClaims<'a> {
+struct LicenseClaims<'a> {
     pub protocol_version: &'a str,
     pub contract_version: &'a str,
     pub kid: &'a str,
@@ -446,14 +446,15 @@ pub fn verify_signed_entitlement(
     Ok(VerifiedEntitlement { state, payload })
 }
 
-/// Verifies a signed entitlement and evaluates its local lifecycle state.
+/// Internal policy evaluation. Only the verified payload parser may supply claims.
+/// Keeping this private prevents callers from substituting unrelated claims for signed bytes.
 ///
 /// # Errors
 ///
 /// Returns a fail-closed licensing error for invalid signatures, contract/product
 /// mismatch, invalid device binding, replay, revocation, invalid time bounds, or
 /// clock rollback.
-pub fn verify_and_evaluate(
+fn verify_and_evaluate(
     verifier: &dyn SignatureVerifier,
     canonical_payload: &[u8],
     signature: &[u8],
