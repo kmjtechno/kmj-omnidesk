@@ -19,11 +19,11 @@ use image::{
     ImageEncoder,
     codecs::png::{CompressionType, FilterType, PngEncoder},
 };
+#[cfg(windows)]
+use omnidesk_core::{media::CaptureAdapter, windows_capture::WindowsDesktopCapture};
 use omnidesk_core::{
     media::Frame, noise_encrypted_transport::UnauthenticatedNoiseChannel, transport::Transport,
 };
-#[cfg(windows)]
-use omnidesk_core::{media::CaptureAdapter, windows_capture::WindowsDesktopCapture};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_CHUNK_PAYLOAD: usize = 48_000;
