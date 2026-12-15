@@ -535,6 +535,11 @@ impl LicensingManager {
 
         let entitlement =
             verify_signed_entitlement(&verifier, &payload_bytes, &signature, &context)?;
+        if resp.lease_expires_at != entitlement.payload.lease_expires_at {
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "lease expiry differs from signed entitlement",
+            ));
+        }
         let state = entitlement.state;
 
         self.active_lease = Some(CachedLease {
@@ -624,6 +629,15 @@ impl LicensingManager {
             .as_ref()
             .ok_or(LicensingClientError::MissingActiveLease)?;
 
+        if now < current_lease.last_trusted_server_time
+            || resp.server_time < current_lease.last_trusted_server_time
+        {
+            return Err(LicensingClientError::ClockRollback {
+                now: now.min(resp.server_time),
+                last_trusted_server_time: current_lease.last_trusted_server_time,
+            });
+        }
+
         let (payload_bytes, signature) = decode_signed_entitlement(&resp.signed_entitlement)?;
 
         let binding = DeviceBinding {
@@ -650,6 +664,11 @@ impl LicensingManager {
 
         let entitlement =
             verify_signed_entitlement(&verifier, &payload_bytes, &signature, &context)?;
+        if resp.lease_expires_at != entitlement.payload.lease_expires_at {
+            return Err(LicensingClientError::InvalidResponseFormat(
+                "lease expiry differs from signed entitlement",
+            ));
+        }
         let state = entitlement.state;
 
         self.active_lease = Some(CachedLease {
@@ -1050,6 +1069,21 @@ mod tests {
             key_set_version: "keys-v1".to_owned(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn activation_rejects_unsigned_lease_expiry_extension() {
+        let mut manager = make_test_manager();
+        let mut response: ActivationResponse =
+            serde_json::from_slice(&activation_for_key_time_test(&manager)).unwrap();
+        response.lease_expires_at += 1;
+        assert_eq!(
+            manager.process_activation_response(&serde_json::to_vec(&response).unwrap(), 1_000_000),
+            Err(LicensingClientError::InvalidResponseFormat(
+                "lease expiry differs from signed entitlement",
+            ))
+        );
+        assert!(manager.active_lease().is_none());
     }
 
     #[test]
