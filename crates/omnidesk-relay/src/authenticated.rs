@@ -1,10 +1,22 @@
 //! Enrolled-device authentication for an isolated relay pilot.
+//!
 //! A public listener additionally requires server-authenticated TLS, reviewed
 //! client integration, enrollment lifecycle and independent WAN qualification.
-use super::*;
+use super::{
+    MAX_WAITING_RELAYS, RELAY_WAIT_TTL, RelayState, SIGNAL_DEADLINE, SWEEP_INTERVAL, SignalResponse,
+    acquire_worker, bridge_streams, read_signal_frame, write_response,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{Arc, Mutex, atomic::AtomicUsize},
+    thread,
+    time::{Duration, Instant},
+};
 
 const MAX_DEVICES: usize = 128;
 const MAX_PAIRS: usize = 128;
