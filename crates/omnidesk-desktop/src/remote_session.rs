@@ -433,8 +433,7 @@ fn read_signal_response(
             .and_then(|()| stream.read_exact(&mut byte))
             .map_err(|err| format!("Signal read: {err}"))?;
         if byte[0] == b'\n' {
-            return serde_json::from_slice(&frame)
-                .map_err(|err| format!("Signal decode: {err}"));
+            return serde_json::from_slice(&frame).map_err(|err| format!("Signal decode: {err}"));
         }
         frame.push(byte[0]);
     }
@@ -656,13 +655,15 @@ mod tests {
             "127.0.0.1:0",
         ] {
             assert!(private_signal_addr(value).is_none());
-            assert!(SignalClient::exchange(
-                value,
-                &SignalRequest::Lookup {
-                    device_id: "test".to_owned(),
-                },
-            )
-            .is_err());
+            assert!(
+                SignalClient::exchange(
+                    value,
+                    &SignalRequest::Lookup {
+                        device_id: "test".to_owned(),
+                    },
+                )
+                .is_err()
+            );
         }
         assert!(private_signal_addr("127.0.0.1:21116").is_some());
         assert!(private_signal_addr("[::1]:21116").is_some());
@@ -675,7 +676,10 @@ mod tests {
         )
         .expect("settings");
         assert!(settings.relay_enabled);
-        assert_eq!(settings.relay_url.as_deref(), Some("wss://relay.kmjtechno.com/relay"));
+        assert_eq!(
+            settings.relay_url.as_deref(),
+            Some("wss://relay.kmjtechno.com/relay")
+        );
 
         let keys: MainPlatformKeysResponse = serde_json::from_str(
             r#"{"protocol_version":"KSLP-v1","contract_version":"kmj.omnidesk.license.v1","product_id":"KMJ_OMNIDESK","algorithm":"Ed25519","keys":[]}"#,
