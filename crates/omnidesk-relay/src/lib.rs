@@ -204,12 +204,14 @@ impl Drop for WorkerPermit {
 }
 
 fn acquire_worker(active: &Arc<AtomicUsize>) -> Option<WorkerPermit> {
-    active
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-            (count < MAX_WORKERS).then_some(count + 1)
-        })
-        .ok()
-        .map(|_| WorkerPermit(Arc::clone(active)))
+    let mut count = active.load(Ordering::Acquire);
+    while count < MAX_WORKERS {
+        match active.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(WorkerPermit(Arc::clone(active))),
+            Err(observed) => count = observed,
+        }
+    }
+    None
 }
 
 /// Runs the signaling + blind relay TCP server until the listener is closed.
