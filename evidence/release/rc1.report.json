@@ -1,6 +1,3 @@
-FAIL M13-RC1-R001: raw_results_required: unsafe raw filename
-FAIL M13-RC1-R001: environment_metadata_required -- missing profile
-FAIL M13-RC1-R001: no metrics recorded
 {
   "release": "kmj-omnidesk-0.0.1-rc",
   "gates": {

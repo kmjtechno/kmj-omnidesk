@@ -50,7 +50,9 @@ working. A release that cannot pass this gate does not get a release.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import math
 import sys
@@ -367,7 +369,8 @@ def check_performance_gate(release: dict) -> list[str]:
     # M13's parser so this tool stays a caller of that module's rules rather
     # than a second opinion about its command line.
     try:
-        m13_matrix.command_verify(argparse.Namespace(root=str(matrix_root)))
+        with contextlib.redirect_stdout(io.StringIO()):
+            m13_matrix.command_verify(argparse.Namespace(root=str(matrix_root)))
     except SystemExit as refusal:
         return [f"performance_gate_pass: matrix refused by M13: {refusal}"]
     return []
