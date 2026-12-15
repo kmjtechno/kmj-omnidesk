@@ -24,6 +24,7 @@ pub mod licensing;
 pub mod licensing_key_discovery;
 pub mod licensing_lifecycle;
 pub mod log_scrubber;
+pub mod managed_relay_join;
 pub mod media;
 pub mod metrics;
 pub mod mutual_identity;
