@@ -3,6 +3,7 @@
 use std::{
     io::{self, Cursor, ErrorKind, Read, Write},
     net::{IpAddr, TcpStream, ToSocketAddrs},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -49,7 +50,10 @@ impl ManagedRelay {
         let agent = ureq::Agent::config_builder()
             .tls_config(
                 TlsConfig::builder()
-                    .provider(TlsProvider::NativeTls)
+                    .provider(TlsProvider::Rustls)
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::ring::default_provider(),
+                    ))
                     .root_certs(RootCerts::PlatformVerifier)
                     .build(),
             )
@@ -397,7 +401,7 @@ mod tests {
     fn expired_relay_read_does_not_consume_buffered_session_bytes() {
         let mut buffered = Cursor::new(tungstenite::Bytes::from_static(b"ABCDEF"));
         let mut target = [0; 3];
-        let expired = Instant::now() - Duration::from_millis(1);
+        let expired = Instant::now();
         for _ in 0..2 {
             assert_eq!(
                 read_buffered_before(&mut buffered, &mut target, expired)
