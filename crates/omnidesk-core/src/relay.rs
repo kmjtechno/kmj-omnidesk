@@ -105,6 +105,7 @@ pub struct RelayUsageMetrics {
     relayed_bytes: u64,
     direct_bytes: u64,
     relay_session_seconds: u64,
+    relay_billed_minutes: u64,
     relay_sessions: u32,
     direct_sessions: u32,
 }
@@ -120,6 +121,15 @@ impl RelayUsageMetrics {
         self.relay_session_seconds = self
             .relay_session_seconds
             .saturating_add(duration.as_secs());
+        // Each session is individually rounded up; aggregating seconds first
+        // silently undercounts two short sessions and sub-second traffic.
+        let whole_minutes = duration.as_secs() / 60;
+        let billed = if !duration.as_secs().is_multiple_of(60) || duration.subsec_nanos() != 0 {
+            whole_minutes.saturating_add(1)
+        } else {
+            whole_minutes
+        };
+        self.relay_billed_minutes = self.relay_billed_minutes.saturating_add(billed);
         self.relay_sessions = self.relay_sessions.saturating_add(1);
     }
 
@@ -160,12 +170,14 @@ impl RelayUsageMetrics {
     /// `0` when no traffic has been metered rather than dividing by zero.
     #[must_use]
     pub fn relay_ratio_bps(&self) -> u16 {
-        let total = self.relayed_bytes.saturating_add(self.direct_bytes);
+        // Use a wider intermediate: saturating u64 multiplication silently
+        // underreports near the counter ceiling (even 100% relay traffic).
+        let total = u128::from(self.relayed_bytes) + u128::from(self.direct_bytes);
         if total == 0 {
             return 0;
         }
 
-        let scaled = self.relayed_bytes.saturating_mul(10_000) / total;
+        let scaled = u128::from(self.relayed_bytes) * 10_000 / total;
         u16::try_from(scaled).unwrap_or(10_000)
     }
 
@@ -176,12 +188,7 @@ impl RelayUsageMetrics {
     /// keeps short sessions from reading as free.
     #[must_use]
     pub const fn relay_session_minutes(&self) -> u64 {
-        let minutes = self.relay_session_seconds / 60;
-        if self.relay_session_seconds % 60 == 0 {
-            minutes
-        } else {
-            minutes.saturating_add(1)
-        }
+        self.relay_billed_minutes
     }
 
     /// Exports the M5 cost metrics in stable, reproducible units.
@@ -249,7 +256,9 @@ pub trait RelayService {
         if authorization == RelayAuthorization::ViewOnlyNoControl {
             return Err(RelayError::AuthorizationDenied);
         }
-
+        // Never delegate resource bounds to a third-party implementation of
+        // forward(). The trait's default authorized boundary must enforce it.
+        validate_frame(&frame, RelaySelectionPolicy::default())?;
         self.forward(frame)?;
         usage.relayed_bytes = usage
             .relayed_bytes
@@ -274,7 +283,9 @@ pub struct RelaySelectionPolicy {
 impl Default for RelaySelectionPolicy {
     fn default() -> Self {
         Self {
-            allow_fallback: true,
+            // Main Platform defaults to relay disabled. An explicit, owner-
+            // validated configuration must opt this policy into fallback.
+            allow_fallback: false,
             max_frame_bytes: MAX_RELAY_FRAME_BYTES,
         }
     }
@@ -374,7 +385,9 @@ pub const fn validate_frame(
     if frame.ciphertext.is_empty() {
         return Err(RelayError::EmptyPayload);
     }
-    if frame.ciphertext.len() > policy.max_frame_bytes {
+    if frame.ciphertext.len() > policy.max_frame_bytes
+        || frame.ciphertext.len() > MAX_RELAY_FRAME_BYTES
+    {
         return Err(RelayError::FrameTooLarge);
     }
     Ok(())
@@ -461,6 +474,28 @@ mod tests {
     ///
     /// Mutation: `saturating_add` -> `+=`. Fails.
     #[test]
+    fn relay_ratio_stays_exact_at_saturating_u64_counter_limits() {
+        let all_relayed = RelayUsageMetrics {
+            relayed_bytes: u64::MAX,
+            ..RelayUsageMetrics::default()
+        };
+        assert_eq!(all_relayed.relay_ratio_bps(), 10_000);
+
+        let half_relayed = RelayUsageMetrics {
+            relayed_bytes: u64::MAX,
+            direct_bytes: u64::MAX,
+            ..RelayUsageMetrics::default()
+        };
+        assert_eq!(half_relayed.relay_ratio_bps(), 5_000);
+
+        let all_direct = RelayUsageMetrics {
+            direct_bytes: u64::MAX,
+            ..RelayUsageMetrics::default()
+        };
+        assert_eq!(all_direct.relay_ratio_bps(), 0);
+    }
+
+    #[test]
     fn usage_counters_saturate_rather_than_wrapping() {
         let mut usage = RelayUsageMetrics::default();
         usage.record_direct(10);
@@ -501,6 +536,21 @@ mod tests {
             1,
             "one second of relay time is still one billed minute"
         );
+    }
+
+    #[test]
+    fn relay_session_minutes_round_each_session_instead_of_combined_time() {
+        let mut usage = RelayUsageMetrics::default();
+        usage.record_relay_session(Duration::from_secs(30));
+        usage.record_relay_session(Duration::from_secs(30));
+        assert_eq!(usage.relay_session_seconds(), 60);
+        assert_eq!(usage.relay_session_minutes(), 2);
+        usage.record_relay_session(Duration::from_millis(1));
+        assert_eq!(usage.relay_session_minutes(), 3);
+        usage.record_relay_session(Duration::from_secs(60) + Duration::from_millis(1));
+        assert_eq!(usage.relay_session_minutes(), 5);
+        usage.record_relay_session(Duration::ZERO);
+        assert_eq!(usage.relay_session_minutes(), 5);
     }
 
     /// A multi-session ledger sums every session, not just the last.
@@ -596,8 +646,11 @@ mod tests {
     }
 
     #[test]
-    fn failed_direct_path_falls_back_to_relay() {
-        let policy = RelaySelectionPolicy::default();
+    fn owner_enabled_fallback_can_use_explicit_relay_candidate() {
+        let policy = RelaySelectionPolicy {
+            allow_fallback: true,
+            ..RelaySelectionPolicy::default()
+        };
 
         assert_eq!(
             policy.choose(false, Some(&relay_candidate())),
@@ -616,11 +669,9 @@ mod tests {
     }
 
     #[test]
-    fn fallback_can_be_disabled_explicitly() {
-        let policy = RelaySelectionPolicy {
-            allow_fallback: false,
-            ..RelaySelectionPolicy::default()
-        };
+    fn relay_remains_disabled_until_owner_configuration_enables_it() {
+        let policy = RelaySelectionPolicy::default();
+        assert!(!policy.allow_fallback);
 
         assert_eq!(
             policy.choose(false, Some(&relay_candidate())),
@@ -769,6 +820,44 @@ mod tests {
             Err(RelayError::AuthorizationDenied)
         );
         assert_eq!(usage.relayed_bytes(), 0);
+    }
+
+    #[test]
+    fn untrusted_relay_implementation_cannot_forward_oversized_authorized_frames() {
+        struct UncheckedRelay(Cell<usize>);
+        impl RelayService for UncheckedRelay {
+            fn forward(&mut self, _frame: RelayFrame<'_>) -> Result<(), RelayError> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let mut relay = UncheckedRelay(Cell::new(0));
+        let mut usage = RelayUsageMetrics::default();
+        let oversized = vec![7_u8; MAX_RELAY_FRAME_BYTES + 1];
+        let frame = RelayFrame {
+            session_id: [7_u8; 16],
+            ciphertext: &oversized,
+        };
+        assert_eq!(
+            relay.forward_authorized(
+                frame,
+                RelayAuthorization::ControllerAuthorizedViewer,
+                &mut usage
+            ),
+            Err(RelayError::FrameTooLarge)
+        );
+        assert_eq!(relay.0.get(), 0);
+        assert_eq!(usage.relayed_bytes(), 0);
+        assert_eq!(
+            validate_frame(
+                &frame,
+                RelaySelectionPolicy {
+                    max_frame_bytes: usize::MAX,
+                    ..RelaySelectionPolicy::default()
+                },
+            ),
+            Err(RelayError::FrameTooLarge)
+        );
     }
 
     #[test]

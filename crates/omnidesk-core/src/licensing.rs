@@ -252,8 +252,35 @@ impl Ed25519SignatureVerifier {
     }
 
     #[must_use]
-    pub fn key_count(&self) -> usize {
+    pub const fn key_count(&self) -> usize {
         self.keys.len()
+    }
+
+    /// Advances the verifier's trusted clock before checking a new signature.
+    /// Never rewinds an already trusted key-validity decision.
+    pub fn advance_trusted_time(&mut self, now: u64) {
+        self.trusted_time = self.trusted_time.max(now);
+    }
+
+    #[must_use]
+    pub const fn trusted_time(&self) -> u64 {
+        self.trusted_time
+    }
+
+    /// Indicates whether the refreshed key set still trusts the exact public
+    /// key which signed a previously verified entitlement.
+    #[must_use]
+    pub fn retains_original_key(&self, previous: &Self, kid: &str) -> bool {
+        let Some(previous_key) = previous.keys.iter().find(|key| key.kid == kid) else {
+            return false;
+        };
+        self.keys.iter().any(|key| {
+            key.kid == kid
+                && key.public_key == previous_key.public_key
+                && key.status != LicenseKeyStatus::Revoked
+                && self.trusted_time >= key.not_before
+                && self.trusted_time < key.not_after
+        })
     }
 }
 
@@ -286,21 +313,20 @@ impl SignatureVerifier for Ed25519SignatureVerifier {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LicenseClaims<'a> {
-    pub protocol_version: &'a str,
-    pub contract_version: &'a str,
-    pub kid: &'a str,
-    pub product_id: &'a str,
-    pub product_slug: &'a str,
-    pub activation_id: &'a str,
-    pub device_public_key_fingerprint: &'a str,
-    pub installation_id: &'a str,
-    pub capabilities: &'a [&'a str],
-    pub issued_at: u64,
-    pub not_before: u64,
-    pub expires_at: u64,
-    pub lease_expires_at: u64,
-    pub sequence: u64,
+struct LicenseClaims<'a> {
+    protocol_version: &'a str,
+    contract_version: &'a str,
+    kid: &'a str,
+    product_id: &'a str,
+    product_slug: &'a str,
+    activation_id: &'a str,
+    device_public_key_fingerprint: &'a str,
+    installation_id: &'a str,
+    issued_at: u64,
+    not_before: u64,
+    expires_at: u64,
+    lease_expires_at: u64,
+    sequence: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,11 +350,6 @@ pub struct VerificationContext<'a> {
     pub last_accepted_sequence: u64,
     pub revocation: RevocationState,
     pub clock: LocalLicenseClock,
-}
-
-#[must_use]
-pub fn has_capability(claims: &LicenseClaims<'_>, capability: &str) -> bool {
-    claims.capabilities.contains(&capability)
 }
 
 const fn temporal_bounds_are_valid(claims: &LicenseClaims<'_>, clock: LocalLicenseClock) -> bool {
@@ -393,11 +414,6 @@ pub fn verify_signed_entitlement(
         return Err(LicenseError::MalformedPayload);
     }
 
-    let capabilities = payload
-        .capabilities
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
     let claims = LicenseClaims {
         protocol_version: &payload.protocol_version,
         contract_version: &payload.contract_version,
@@ -407,7 +423,6 @@ pub fn verify_signed_entitlement(
         activation_id: &payload.activation_id,
         device_public_key_fingerprint: &payload.device_public_key_fingerprint,
         installation_id: &payload.installation_id,
-        capabilities: &capabilities,
         issued_at: payload.issued_at,
         not_before: payload.not_before,
         expires_at: payload.expires_at,
@@ -419,14 +434,15 @@ pub fn verify_signed_entitlement(
     Ok(VerifiedEntitlement { state, payload })
 }
 
-/// Verifies a signed entitlement and evaluates its local lifecycle state.
+/// Internal policy evaluation. Only the verified payload parser may supply claims.
+/// Keeping this private prevents callers from substituting unrelated claims for signed bytes.
 ///
 /// # Errors
 ///
 /// Returns a fail-closed licensing error for invalid signatures, contract/product
 /// mismatch, invalid device binding, replay, revocation, invalid time bounds, or
 /// clock rollback.
-pub fn verify_and_evaluate(
+fn verify_and_evaluate(
     verifier: &dyn SignatureVerifier,
     canonical_payload: &[u8],
     signature: &[u8],
@@ -508,7 +524,6 @@ mod tests {
             activation_id: "activation-1",
             device_public_key_fingerprint: "device-fingerprint",
             installation_id: "install-1",
-            capabilities: &["remote.interactive", "file.transfer"],
             issued_at: 900,
             not_before: 900,
             expires_at: 10_000,
@@ -892,8 +907,33 @@ mod tests {
 
     #[test]
     fn capability_lookup_is_explicit() {
-        let value = claims();
-        assert!(has_capability(&value, "remote.interactive"));
-        assert!(!has_capability(&value, "enterprise.sso"));
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let key = SigningKey::from_bytes(&[44_u8; 32]);
+        let verifier = Ed25519SignatureVerifier::new(
+            vec![LicensePublicKey {
+                kid: "kid-boundary".to_owned(),
+                public_key: key.verifying_key().to_bytes(),
+                not_before: 0,
+                not_after: u64::MAX,
+                status: LicenseKeyStatus::Active,
+            }],
+            1_000,
+        )
+        .unwrap();
+        let payload = br#"{"protocol_version":"KSLP-v1","contract_version":"kmj.omnidesk.license.v1","jti":"jti-000000000001","kid":"kid-boundary","license_id":"license-1","entitlement_id":"entitlement-1","customer_id":"customer-1","organization_id":null,"product_id":"KMJ_OMNIDESK","product_slug":"kmj-omnidesk","plan":"Professional","activation_id":"activation-1","device_public_key_fingerprint":"device-fingerprint","installation_id":"install-1","capabilities":["remote.interactive","file.transfer"],"limits":{"licensed_users":1,"managed_devices":5,"concurrent_sessions":2,"unattended_devices":3,"relay_bytes_monthly":1000,"relay_policy":"direct_preferred"},"iat":900,"nbf":900,"exp":10000,"lease_expires_at":2000,"sequence":2,"nonce":"nonce-00000000001"}"#;
+        let signature = key.sign(payload).to_bytes();
+        let entitlement =
+            verify_signed_entitlement(&verifier, payload, &signature, &context(1_000)).unwrap();
+        assert!(entitlement.has_capability("remote.interactive"));
+        assert!(!entitlement.has_capability("enterprise.sso"));
+
+        let mut altered: serde_json::Value = serde_json::from_slice(payload).unwrap();
+        altered["capabilities"] = serde_json::json!(["enterprise.sso"]);
+        let altered = serde_json::to_vec(&altered).unwrap();
+        assert_eq!(
+            verify_signed_entitlement(&verifier, &altered, &signature, &context(1_000)),
+            Err(LicenseError::InvalidSignature)
+        );
     }
 }

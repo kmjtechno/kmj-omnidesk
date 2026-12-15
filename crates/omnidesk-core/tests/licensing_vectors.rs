@@ -1,8 +1,9 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signer, SigningKey};
 use omnidesk_core::licensing::{
     DeviceBinding, Ed25519SignatureVerifier, LICENSE_CONTRACT_VERSION, LICENSE_PROTOCOL_VERSION,
-    LicenseClaims, LicenseError, LicenseKeyStatus, LicensePlan, LicensePublicKey, LicenseState,
-    LocalLicenseClock, ResourceLimitKind, RevocationState, SignatureVerifier, VerificationContext,
+    LicenseError, LicenseKeyStatus, LicensePlan, LicensePublicKey, LicenseState, LocalLicenseClock,
+    ResourceLimitKind, RevocationState, SignatureVerifier, VerificationContext,
     verify_signed_entitlement,
 };
 use omnidesk_core::{PRODUCT_ID, PRODUCT_SLUG};
@@ -12,19 +13,6 @@ const ED25519_VECTOR: &str =
     include_str!("../../../protocol/licensing/test-vectors/ed25519-v1.json");
 const POLICY_VECTORS: &str =
     include_str!("../../../protocol/licensing/test-vectors/policy-v1.json");
-
-struct AcceptTestSignature;
-
-impl SignatureVerifier for AcceptTestSignature {
-    fn verify(
-        &self,
-        _kid: &str,
-        _canonical_payload: &[u8],
-        _signature: &[u8],
-    ) -> Result<(), LicenseError> {
-        Ok(())
-    }
-}
 
 fn value_str<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key]
@@ -181,22 +169,52 @@ fn committed_policy_vectors_match_client_state_machine() {
         let grace_expires_at = value_u64(vector, "grace_expires_at");
         let expires_at = grace_expires_at.saturating_add(10_000);
 
-        let claims = LicenseClaims {
-            protocol_version: LICENSE_PROTOCOL_VERSION,
-            contract_version: LICENSE_CONTRACT_VERSION,
-            kid: "test-policy-kid",
-            product_id: PRODUCT_ID,
-            product_slug: PRODUCT_SLUG,
-            activation_id: "activation-vector",
-            device_public_key_fingerprint: "vector-device-fingerprint",
-            installation_id: "vector-install",
-            capabilities: &["remote.interactive"],
-            issued_at: 900,
-            not_before: 900,
-            expires_at,
-            lease_expires_at,
-            sequence: value_u64(vector, "sequence"),
-        };
+        // A deterministic CI-only key; never used for a customer entitlement.
+        let key = SigningKey::from_bytes(&[71_u8; 32]);
+        let verifier = Ed25519SignatureVerifier::new(
+            vec![LicensePublicKey {
+                kid: "test-policy-kid".to_owned(),
+                public_key: key.verifying_key().to_bytes(),
+                not_before: 0,
+                not_after: u64::MAX,
+                status: LicenseKeyStatus::Active,
+            }],
+            value_u64(vector, "now"),
+        )
+        .expect("policy test key must be accepted");
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "protocol_version": LICENSE_PROTOCOL_VERSION,
+            "contract_version": LICENSE_CONTRACT_VERSION,
+            "kid": "test-policy-kid",
+            "jti": "policy-vector-jti",
+            "license_id": "policy-vector-license",
+            "entitlement_id": "policy-vector-entitlement",
+            "customer_id": "policy-vector-customer",
+            "organization_id": null,
+            "product_id": PRODUCT_ID,
+            "product_slug": PRODUCT_SLUG,
+            "plan": "Professional",
+            "activation_id": "activation-vector",
+            "device_public_key_fingerprint": "vector-device-fingerprint",
+            "installation_id": "vector-install",
+            "capabilities": ["remote.interactive"],
+            "limits": {
+                "licensed_users": 1,
+                "managed_devices": 1,
+                "concurrent_sessions": 1,
+                "unattended_devices": 0,
+                "relay_bytes_monthly": 0,
+                "relay_policy": "disabled"
+            },
+            "iat": 900,
+            "nbf": 900,
+            "exp": expires_at,
+            "lease_expires_at": lease_expires_at,
+            "sequence": value_u64(vector, "sequence"),
+            "nonce": "policy-vector-nonce"
+        }))
+        .expect("policy vector must serialize");
+        let signature = key.sign(&payload).to_bytes();
 
         let context = VerificationContext {
             binding: DeviceBinding {
@@ -218,13 +236,8 @@ fn committed_policy_vectors_match_client_state_machine() {
             },
         };
 
-        let result = omnidesk_core::licensing::verify_and_evaluate(
-            &AcceptTestSignature,
-            b"vector-policy-payload",
-            b"vector-policy-signature",
-            &claims,
-            &context,
-        );
+        let result = verify_signed_entitlement(&verifier, &payload, &signature, &context)
+            .map(|entitlement| entitlement.state);
         assert_eq!(
             normalized_outcome(result),
             value_str(vector, "expected"),

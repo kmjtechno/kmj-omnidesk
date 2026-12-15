@@ -126,7 +126,15 @@ impl AdaptiveQualityGate {
         // rung allows. Elapsed time cannot straddle a boundary, because there
         // is no boundary to straddle.
         if let Some(last) = self.last_sent_ms {
-            if tick_ms.saturating_sub(last) < period {
+            if tick_ms < last {
+                // A reconnect/restarted monotonic clock must not freeze video
+                // until the new tick catches up to the old session epoch.
+                // Start a new pacing horizon, suppressing this one frame so
+                // the reset cannot burst above the configured FPS.
+                self.last_sent_ms = Some(tick_ms);
+                return PacingDecision::Skip(SkipReason::NotDueYet);
+            }
+            if tick_ms - last < period {
                 return PacingDecision::Skip(SkipReason::NotDueYet);
             }
         }
@@ -349,6 +357,22 @@ mod tests {
             PacingDecision::Skip(SkipReason::NotDueYet)
         );
         assert_eq!(gate.pacing_for(50), PacingDecision::Send);
+    }
+
+    #[test]
+    fn reconnect_tick_reset_recovers_without_an_immediate_frame_burst() {
+        let mut gate = gate_at(QualityLevel::Medium);
+        assert_eq!(gate.frame_period_ms(), 50);
+        assert_eq!(gate.pacing_for(500_000), PacingDecision::Send);
+        assert_eq!(
+            gate.pacing_for(100),
+            PacingDecision::Skip(SkipReason::NotDueYet)
+        );
+        assert_eq!(
+            gate.pacing_for(149),
+            PacingDecision::Skip(SkipReason::NotDueYet)
+        );
+        assert_eq!(gate.pacing_for(150), PacingDecision::Send);
     }
 
     #[test]

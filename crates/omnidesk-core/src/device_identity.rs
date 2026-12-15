@@ -160,6 +160,12 @@ impl DeviceIdentity {
         &self.public_id
     }
 
+    /// Ed25519 signing key.
+    #[must_use]
+    pub const fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
     /// Ed25519 verifying key.
     #[must_use]
     pub const fn verifying_key(&self) -> &VerifyingKey {
@@ -413,7 +419,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("hex length must be even".to_owned());
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
