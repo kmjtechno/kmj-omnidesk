@@ -1113,10 +1113,7 @@ mod tests {
             server_time: 999_999,
         };
         assert!(matches!(
-            manager.process_renewal_response(
-                &serde_json::to_vec(&renewal).unwrap(),
-                1_001_000,
-            ),
+            manager.process_renewal_response(&serde_json::to_vec(&renewal).unwrap(), 1_001_000,),
             Err(LicensingClientError::ClockRollback { .. })
         ));
         assert_eq!(manager.active_lease(), Some(&original));
@@ -1124,19 +1121,18 @@ mod tests {
         renewal.server_time = 1_001_000;
         renewal.lease_expires_at += 1;
         assert_eq!(
-            manager.process_renewal_response(
-                &serde_json::to_vec(&renewal).unwrap(),
-                1_001_000,
-            ),
+            manager.process_renewal_response(&serde_json::to_vec(&renewal).unwrap(), 1_001_000,),
             Err(LicensingClientError::InvalidResponseFormat(
                 "lease expiry differs from signed entitlement",
             ))
         );
         assert_eq!(manager.active_lease(), Some(&original));
         renewal.lease_expires_at -= 1;
-        assert!(manager
-            .process_renewal_response(&serde_json::to_vec(&renewal).unwrap(), 1_001_000)
-            .is_ok());
+        assert!(
+            manager
+                .process_renewal_response(&serde_json::to_vec(&renewal).unwrap(), 1_001_000)
+                .is_ok()
+        );
     }
 
     #[test]
