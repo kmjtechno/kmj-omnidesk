@@ -22,3 +22,6 @@ unsafe_code = "forbid"
 all = "deny"
 pedantic = "warn"
 nursery = "warn"
+
+[profile.release]
+lto = "thin"

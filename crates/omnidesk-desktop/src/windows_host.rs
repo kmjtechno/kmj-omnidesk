@@ -766,12 +766,12 @@ fn blit_remote_frame(
         return;
     }
     let dst_h = win_h - HEADER_H;
+    let x_map: Vec<usize> = (0..win_w).map(|dx| (dx * src_w) / win_w).collect();
     for dy in 0..dst_h {
         let sy = (dy * src_h) / dst_h;
         let dst_row = (dy + HEADER_H) * win_w;
         let src_row = sy * src_w;
-        for dx in 0..win_w {
-            let sx = (dx * src_w) / win_w;
+        for (dx, &sx) in x_map.iter().enumerate() {
             if let (Some(dst), Some(&src)) =
                 (buffer.get_mut(dst_row + dx), pixels.get(src_row + sx))
             {

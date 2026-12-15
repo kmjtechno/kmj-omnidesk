@@ -15,7 +15,10 @@ use std::{
     time::Duration,
 };
 
-use image::{ImageEncoder, codecs::png::PngEncoder};
+use image::{
+    ImageEncoder,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use omnidesk_core::{
     media::{CaptureAdapter, Frame},
     noise_encrypted_transport::UnauthenticatedNoiseChannel,
@@ -125,30 +128,34 @@ impl WireMessage {
     }
 }
 
-/// Encodes a captured BGRA `Frame` into a PNG byte buffer for encrypted streaming.
+/// Encodes a captured BGRA `Frame` into a fast-compressed RGB8 PNG buffer.
 #[must_use]
 pub fn encode_bgra_to_png(frame: &Frame) -> Option<Vec<u8>> {
-    let w = usize::try_from(frame.width()).ok()?;
-    let h = usize::try_from(frame.height()).ok()?;
+    let width = usize::try_from(frame.width()).ok()?;
+    let height = usize::try_from(frame.height()).ok()?;
     let stride = usize::try_from(frame.stride()).ok()?;
-    let mut rgba = Vec::with_capacity(w.checked_mul(h)?.checked_mul(4)?);
+    let mut rgb = Vec::with_capacity(width.checked_mul(height)?.checked_mul(3)?);
     let data = frame.data();
-    for row in 0..h {
+    for row in 0..height {
         let row_start = row.checked_mul(stride)?;
-        let row_end = row_start.checked_add(w.checked_mul(4)?)?;
+        let row_end = row_start.checked_add(width.checked_mul(4)?)?;
         let slice = data.get(row_start..row_end)?;
         for px in slice.chunks_exact(4) {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            rgb.extend_from_slice(&[px[2], px[1], px[0]]);
         }
     }
-    let mut out = Vec::new();
-    let encoder = PngEncoder::new(Cursor::new(&mut out));
+    let mut out = Vec::with_capacity(rgb.len() / 4);
+    let encoder = PngEncoder::new_with_quality(
+        Cursor::new(&mut out),
+        CompressionType::Fast,
+        FilterType::NoFilter,
+    );
     encoder
         .write_image(
-            &rgba,
+            &rgb,
             frame.width(),
             frame.height(),
-            image::ColorType::Rgba8.into(),
+            image::ColorType::Rgb8.into(),
         )
         .ok()?;
     Some(out)
@@ -470,6 +477,15 @@ impl SignalClient {
     }
 }
 
+fn frame_fingerprint(data: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in data.iter().step_by(64) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
 /// Streams captured Windows desktop frames over an encrypted Noise channel
 /// while applying incoming remote mouse/keyboard events when `allow_input` is true.
 pub fn run_host_stream_loop<T: Transport>(
@@ -479,31 +495,44 @@ pub fn run_host_stream_loop<T: Transport>(
 ) {
     let mut capture = WindowsDesktopCapture;
     let mut frame_id: u32 = 1;
+    let mut last_hash: Option<u64> = None;
     while !stop.load(Ordering::Acquire) {
-        if let Ok(frame) = capture.capture()
-            && let Some(png) = encode_bgra_to_png(&frame)
-        {
-            for chunk in chunk_png_frame(frame_id, frame.width(), frame.height(), &png) {
-                if channel.send(&chunk.encode()).is_err() {
+        while channel.has_pending_data() {
+            match channel.receive() {
+                Ok(Some(bytes)) => {
+                    if let Some(msg) = WireMessage::decode(&bytes) {
+                        if matches!(msg, WireMessage::Disconnect) {
+                            stop.store(true, Ordering::Release);
+                            return;
+                        }
+                        if allow_input {
+                            let _ = apply_remote_input(&msg);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
                     stop.store(true, Ordering::Release);
-                    break;
+                    return;
                 }
             }
-            frame_id = frame_id.wrapping_add(1);
         }
-        // Drain any pending input event from client without blocking capture cadence.
-        if let Ok(Some(bytes)) = channel.receive()
-            && let Some(msg) = WireMessage::decode(&bytes)
-        {
-            if matches!(msg, WireMessage::Disconnect) {
-                stop.store(true, Ordering::Release);
-                break;
-            }
-            if allow_input {
-                let _ = apply_remote_input(&msg);
+        if let Ok(frame) = capture.capture() {
+            let hash = frame_fingerprint(frame.data());
+            if last_hash != Some(hash)
+                && let Some(png) = encode_bgra_to_png(&frame)
+            {
+                last_hash = Some(hash);
+                for chunk in chunk_png_frame(frame_id, frame.width(), frame.height(), &png) {
+                    if channel.send(&chunk.encode()).is_err() {
+                        stop.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+                frame_id = frame_id.wrapping_add(1);
             }
         }
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(33));
     }
 }
 
@@ -523,25 +552,29 @@ pub fn run_client_stream_loop<T: Transport>(
                 return;
             }
         }
-        match channel.receive() {
-            Ok(Some(bytes)) => {
-                if let Some(msg) = WireMessage::decode(&bytes) {
-                    if matches!(msg, WireMessage::Disconnect) {
-                        stop.store(true, Ordering::Release);
-                        break;
-                    }
-                    if let Some(png) = reassembler.push(msg)
-                        && let Some(decoded) = decode_png_to_argb(&png)
-                    {
-                        let _ = frame_tx.try_send(decoded);
+        if channel.has_pending_data() {
+            match channel.receive() {
+                Ok(Some(bytes)) => {
+                    if let Some(msg) = WireMessage::decode(&bytes) {
+                        if matches!(msg, WireMessage::Disconnect) {
+                            stop.store(true, Ordering::Release);
+                            break;
+                        }
+                        if let Some(png) = reassembler.push(msg)
+                            && let Some(decoded) = decode_png_to_argb(&png)
+                        {
+                            let _ = frame_tx.try_send(decoded);
+                        }
                     }
                 }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(16)),
-            Err(_) => {
-                stop.store(true, Ordering::Release);
-                break;
-            }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }

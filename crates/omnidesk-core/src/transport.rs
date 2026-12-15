@@ -42,6 +42,10 @@ pub trait Transport {
     ///
     /// Returns an error when the transport is closed or an invalid frame/I/O failure occurs.
     fn receive(&mut self) -> Result<Option<Vec<u8>>, TransportError>;
+    /// Returns `true` when at least one byte/frame is immediately readable without blocking.
+    fn has_pending_data(&self) -> bool {
+        true
+    }
     /// Closes the transport and discards any queued local payloads.
     fn close(&mut self);
 }
@@ -75,6 +79,10 @@ impl Transport for LoopbackTransport {
         }
 
         Ok(self.queue.pop_front())
+    }
+
+    fn has_pending_data(&self) -> bool {
+        !self.closed && !self.queue.is_empty()
     }
 
     fn close(&mut self) {
@@ -218,6 +226,16 @@ impl Transport for TcpLanTransport {
         Ok(Some(payload))
     }
 
+    fn has_pending_data(&self) -> bool {
+        if self.closed {
+            return false;
+        }
+        let _ = self.stream.set_nonblocking(true);
+        let ready = matches!(self.stream.peek(&mut [0_u8; 1]), Ok(n) if n > 0);
+        let _ = self.stream.set_nonblocking(false);
+        ready
+    }
+
     fn close(&mut self) {
         if !self.closed {
             let _ = self.stream.shutdown(Shutdown::Both);
@@ -302,6 +320,13 @@ impl Transport for HostTransport {
         match self {
             Self::Tcp(t) => t.receive(),
             Self::Loopback(t) => t.receive(),
+        }
+    }
+
+    fn has_pending_data(&self) -> bool {
+        match self {
+            Self::Tcp(t) => t.has_pending_data(),
+            Self::Loopback(t) => t.has_pending_data(),
         }
     }
 

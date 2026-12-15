@@ -223,6 +223,10 @@ impl<T: Transport> Transport for UnauthenticatedNoiseChannel<T> {
         Ok(Some(plain))
     }
 
+    fn has_pending_data(&self) -> bool {
+        !self.closed && self.inner.has_pending_data()
+    }
+
     fn close(&mut self) {
         self.poison();
     }
