@@ -440,12 +440,13 @@ struct OutboundProofRequest {
     tenant: String,
     password: String,
     now: u64,
+    frame_tx: mpsc::SyncSender<(usize, usize, Vec<u32>)>,
+    input_rx: Receiver<crate::remote_session::WireMessage>,
 }
 
-/// One in-flight, password-only diagnostic. It MUST NOT carry a control
-/// capability or be used to display a remote-control permission prompt.
 struct OutboundProofJob {
     result_rx: Receiver<Result<(), String>>,
+    connected_rx: Receiver<()>,
     cancelled: Arc<AtomicBool>,
     operator_cancelled: bool,
 }
@@ -462,6 +463,7 @@ impl OutboundProofJob {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let (tx, result_rx) = mpsc::sync_channel(1);
+        let (connected_tx, connected_rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("omnidesk-outbound-auth-probe".to_owned())
             .spawn(move || {
@@ -473,6 +475,8 @@ impl OutboundProofJob {
                     tenant,
                     password,
                     now,
+                    frame_tx,
+                    input_rx,
                 } = request;
                 let result = if worker_cancelled.load(Ordering::Acquire) {
                     Err("Operator cancelled before connect".to_owned())
@@ -481,8 +485,6 @@ impl OutboundProofJob {
                         Ok(transport) => match transport.configure_attended_auth_timeout() {
                             Ok(()) => match UnauthenticatedNoiseChannel::connect(transport) {
                                 Ok(mut encrypted) => {
-                                    // Refuse to send the password proof if the
-                                    // operator cancelled during Noise negotiation.
                                     let verified = if worker_cancelled.load(Ordering::Acquire) {
                                         Err("Operator cancelled during Noise handshake".to_owned())
                                     } else {
@@ -497,9 +499,6 @@ impl OutboundProofJob {
                                         )
                                         .map_err(|err| format!("{err:?}"))
                                     };
-                                    // Password proof is not permission.
-                                    // Require the host's later encrypted decision;
-                                    // diagnostic mode cannot return control.
                                     let result = verified.and_then(|()| {
                                         encrypted
                                             .configure_attended_consent_timeout()
@@ -507,6 +506,15 @@ impl OutboundProofJob {
                                         client_await_attended_host_consent(&mut encrypted)
                                             .map_err(|err| format!("Host consent refused: {err:?}"))
                                     });
+                                    if result.is_ok() && ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
+                                        let _ = connected_tx.try_send(());
+                                        crate::remote_session::run_client_stream_loop(
+                                            &mut encrypted,
+                                            &frame_tx,
+                                            &input_rx,
+                                            &worker_cancelled,
+                                        );
+                                    }
                                     encrypted.close();
                                     result
                                 }
@@ -522,6 +530,7 @@ impl OutboundProofJob {
             })?;
         Ok(Self {
             result_rx,
+            connected_rx,
             cancelled,
             operator_cancelled: false,
         })
@@ -576,6 +585,67 @@ struct DesktopHost {
     remote_frame_rx: Option<std::sync::mpsc::Receiver<(usize, usize, Vec<u32>)>>,
     remote_input_tx: Option<std::sync::mpsc::SyncSender<crate::remote_session::WireMessage>>,
     live_session_stop: Option<Arc<AtomicBool>>,
+}
+
+fn resolve_listen_target() -> Option<std::net::SocketAddr> {
+    secure_proof_diagnostic_bind().or_else(|| {
+        if ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
+            "0.0.0.0:21118".parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn spawn_signal_registration(identity: &DeviceIdentity) {
+    use base64::Engine as _;
+    let device_id = identity.public_id().to_owned();
+    let public_key_b64 =
+        base64::engine::general_purpose::STANDARD.encode(identity.public_key_bytes());
+    let _ = std::thread::Builder::new()
+        .name("omnidesk-signal-register".to_owned())
+        .spawn(move || {
+            let server = crate::remote_session::SignalClient::server_addr();
+            let req = crate::remote_session::SignalRequest::Register {
+                device_id,
+                public_key_b64,
+                listen_port: 21118,
+                lan_ip: None,
+            };
+            loop {
+                let _ = crate::remote_session::SignalClient::exchange(&server, &req);
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+}
+
+fn resolve_target_endpoint(expected_host_id: &str) -> Option<std::net::SocketAddr> {
+    expected_host_id
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .or_else(|| {
+            std::env::var("OMNIDESK_PEER_ADDR")
+                .ok()
+                .and_then(|address| address.parse().ok())
+        })
+        .or_else(|| {
+            let server = crate::remote_session::SignalClient::server_addr();
+            match crate::remote_session::SignalClient::exchange(
+                &server,
+                &crate::remote_session::SignalRequest::Lookup {
+                    device_id: expected_host_id.to_owned(),
+                },
+            ) {
+                Ok(crate::remote_session::SignalResponse::PeerInfo {
+                    lan_addr,
+                    observed_addr,
+                    ..
+                }) => lan_addr
+                    .and_then(|addr| addr.parse().ok())
+                    .or_else(|| observed_addr.parse().ok()),
+                _ => None,
+            }
+        })
 }
 
 fn copy_to_clipboard(text: &str) -> bool {
@@ -695,6 +765,9 @@ impl DesktopHost {
         // to silently issue an unpinned ephemeral identity on every start.
         if let Ok(identity) = DeviceIdentity::load_or_create(&identity_path, now) {
             shell.set_local_device_id(identity.public_id());
+            if ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
+                spawn_signal_registration(&identity);
+            }
         } else {
             shell.set_local_device_id("");
             shell.set_error("Device identity unavailable: cannot establish trusted sessions");
@@ -711,14 +784,7 @@ impl DesktopHost {
         // bound to loopback or a named private LAN address. It never grants
         // remote desktop access and keeps the bounded incoming queue.
         let (incoming_tx, incoming_rx) = std::sync::mpsc::sync_channel::<IncomingPeer>(16);
-        let listen_target = secure_proof_diagnostic_bind().or_else(|| {
-            if ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
-                "0.0.0.0:21118".parse().ok()
-            } else {
-                None
-            }
-        });
-        if let Some(listen_addr) = listen_target {
+        if let Some(listen_addr) = resolve_listen_target() {
             match std::net::TcpListener::bind(listen_addr) {
                 Ok(listener) => {
                     let result = std::thread::Builder::new()
@@ -913,18 +979,10 @@ impl DesktopHost {
                 .set_error("Local signing identity unavailable; connection refused");
             return;
         };
-        let target_addr = expected_host_id
-            .parse::<std::net::SocketAddr>()
-            .ok()
-            .or_else(|| {
-                std::env::var("OMNIDESK_PEER_ADDR")
-                    .ok()
-                    .and_then(|address| address.parse().ok())
-            });
-        let Some(address) = target_addr else {
+        let Some(address) = resolve_target_endpoint(&expected_host_id) else {
             self.shell.disconnect();
             self.shell.set_error(
-                "No approved host endpoint: configure OMNIDESK_PEER_ADDR for the enrolled host",
+                "No approved host endpoint found (set OMNIDESK_PEER_ADDR or ensure signaling server is online)",
             );
             return;
         };
@@ -940,6 +998,8 @@ impl DesktopHost {
         // editable GUI. The one worker owns it until completion.
         self.shell.clear_remote_password();
         self.shell.disconnect();
+        let (frame_tx, frame_rx) = mpsc::sync_channel(4);
+        let (input_tx, input_rx) = mpsc::sync_channel(64);
         match OutboundProofJob::launch(OutboundProofRequest {
             address,
             expected_host_id,
@@ -948,11 +1008,15 @@ impl DesktopHost {
             tenant,
             password,
             now,
+            frame_tx,
+            input_rx,
         }) {
             Ok(job) => {
                 self.outbound_proof = Some(job);
+                self.remote_frame_rx = Some(frame_rx);
+                self.remote_input_tx = Some(input_tx);
                 self.shell
-                    .set_error("Encrypted password authentication in progress (no remote control)");
+                    .set_error("Encrypted password authentication in progress...");
             }
             Err(err) => {
                 self.shell
@@ -962,12 +1026,26 @@ impl DesktopHost {
     }
 
     fn poll_outbound_proof(&mut self) {
+        if self
+            .outbound_proof
+            .as_ref()
+            .is_some_and(|job| job.connected_rx.try_recv().is_ok())
+        {
+            self.shell
+                .decide_permission(omnidesk_core::product_shell::PermissionDecision::Allow);
+            self.shell
+                .set_error("Encrypted remote desktop session active");
+            self.refresh_presentation();
+        }
         let status = self
             .outbound_proof
             .as_ref()
             .and_then(OutboundProofJob::completed_status);
         if let Some(status) = status {
             self.outbound_proof = None;
+            self.remote_frame = None;
+            self.remote_frame_rx = None;
+            self.remote_input_tx = None;
             self.shell.disconnect();
             self.shell.set_error(status);
             self.refresh_presentation();
@@ -1566,6 +1644,46 @@ impl ApplicationHandler<AccessKitEvent> for DesktopHost {
                     (Some(x), Some(y)) => Some((x, y)),
                     _ => None,
                 };
+                if self.shell.primary_view() == PrimaryView::Session
+                    && let (Some((x, y)), Some(tx), Some(window), Some((src_w, src_h, _))) = (
+                        self.cursor_position,
+                        self.remote_input_tx.as_ref(),
+                        self.window.as_ref(),
+                        self.remote_frame.as_ref(),
+                    )
+                {
+                    let size = window.inner_size();
+                    let win_w = usize::try_from(size.width).unwrap_or(1).max(1);
+                    let win_h = usize::try_from(size.height).unwrap_or(71).max(71);
+                    if y >= 70 {
+                        let rx = i32::try_from((x * src_w) / win_w).unwrap_or(0);
+                        let ry = i32::try_from(((y - 70) * src_h) / (win_h - 70)).unwrap_or(0);
+                        let _ = tx.try_send(crate::remote_session::WireMessage::PointerMove {
+                            x: rx,
+                            y: ry,
+                        });
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. }
+                if self.shell.primary_view() == PrimaryView::Session
+                    && self.remote_input_tx.is_some()
+                    && self.cursor_position.is_some_and(|(_, y)| y >= 70) =>
+            {
+                let btn = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Right => 2,
+                    MouseButton::Middle => 3,
+                    _ => 0,
+                };
+                if btn != 0
+                    && let Some(tx) = self.remote_input_tx.as_ref()
+                {
+                    let _ = tx.try_send(crate::remote_session::WireMessage::PointerButton {
+                        button: btn,
+                        pressed: state == ElementState::Pressed,
+                    });
+                }
             }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -1980,6 +2098,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut job = super::OutboundProofJob {
             result_rx,
+            connected_rx: mpsc::sync_channel(1).1,
             cancelled: Arc::clone(&cancelled),
             operator_cancelled: false,
         };
@@ -2005,6 +2124,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let job = super::OutboundProofJob {
             result_rx,
+            connected_rx: mpsc::sync_channel(1).1,
             cancelled: Arc::clone(&cancelled),
             operator_cancelled: false,
         };
@@ -2019,6 +2139,7 @@ mod tests {
         let (tx, result_rx) = mpsc::sync_channel(1);
         let job = super::OutboundProofJob {
             result_rx,
+            connected_rx: mpsc::sync_channel(1).1,
             cancelled: Arc::new(AtomicBool::new(false)),
             operator_cancelled: false,
         };
@@ -2032,6 +2153,7 @@ mod tests {
         drop(tx);
         let lost = super::OutboundProofJob {
             result_rx,
+            connected_rx: mpsc::sync_channel(1).1,
             cancelled: Arc::new(AtomicBool::new(false)),
             operator_cancelled: false,
         };
