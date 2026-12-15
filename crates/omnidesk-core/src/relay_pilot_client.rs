@@ -173,9 +173,10 @@ pub fn exchange(
     Ok((reply, paired.then_some(stream)))
 }
 
-/// Resolve an enrolled peer only when the reply matches its independently
-/// pinned identity and key. The private pilot may return loopback endpoints
-/// only; LAN/WAN discovery requires a separately qualified transport policy.
+/// Resolve a peer using its independently pinned identity and key.
+///
+/// The private pilot accepts only loopback endpoints. LAN/WAN discovery
+/// requires a separately qualified transport policy.
 #[must_use]
 pub fn trusted_loopback_endpoint(
     reply: &PilotResponse,
