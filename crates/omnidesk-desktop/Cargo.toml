@@ -16,6 +16,8 @@ ab_glyph = "0.2.32"
 accesskit = "0.25.1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]
 winit = "0.30"

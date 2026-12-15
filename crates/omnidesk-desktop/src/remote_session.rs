@@ -4,10 +4,25 @@
 //! identity + attended password proof + visible host consent) to stream
 //! chunked PNG screen frames from Host to Client and input events back.
 
-use std::io::Cursor;
+use std::{
+    io::{BufRead, BufReader, Cursor, Write},
+    net::TcpStream,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender},
+    },
+    time::Duration,
+};
 
 use image::{ImageEncoder, codecs::png::PngEncoder};
-use omnidesk_core::media::Frame;
+use omnidesk_core::{
+    media::{CaptureAdapter, Frame},
+    noise_encrypted_transport::UnauthenticatedNoiseChannel,
+    transport::Transport,
+    windows_capture::WindowsDesktopCapture,
+};
+use serde::{Deserialize, Serialize};
 
 pub const MAX_CHUNK_PAYLOAD: usize = 48_000;
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -237,6 +252,186 @@ pub fn apply_remote_input(msg: &WireMessage) -> bool {
             omnidesk_win_input::key_event(key_code, pressed)
         }
         WireMessage::ScreenChunk { .. } | WireMessage::Disconnect => false,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignalRequest {
+    Register {
+        device_id: String,
+        public_key_b64: String,
+        listen_port: u16,
+        lan_ip: Option<String>,
+    },
+    Lookup {
+        device_id: String,
+    },
+    RelayBind {
+        session_token: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SignalResponse {
+    Registered {
+        observed_ip: String,
+    },
+    PeerInfo {
+        device_id: String,
+        public_key_b64: String,
+        observed_addr: String,
+        lan_addr: Option<String>,
+    },
+    NotFound,
+    RelayPaired,
+    Error {
+        message: String,
+    },
+}
+
+/// Lightweight signaling + blind-relay client for `omnidesk-relay`.
+pub struct SignalClient;
+
+impl SignalClient {
+    /// Returns the configured signaling server (`OMNIDESK_SIGNAL_SERVER` or `kmjtechno.com:21116`).
+    #[must_use]
+    pub fn server_addr() -> String {
+        std::env::var("OMNIDESK_SIGNAL_SERVER").unwrap_or_else(|_| "kmjtechno.com:21116".to_owned())
+    }
+
+    /// Sends one signaling request (`Register` or `Lookup`) and reads the JSON response.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the relay server is unreachable or returns invalid JSON.
+    pub fn exchange(server: &str, request: &SignalRequest) -> Result<SignalResponse, String> {
+        let mut stream =
+            TcpStream::connect(server).map_err(|err| format!("Signal connect: {err}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let line = serde_json::to_string(request).map_err(|err| format!("Signal encode: {err}"))?;
+        stream
+            .write_all(line.as_bytes())
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush())
+            .map_err(|err| format!("Signal write: {err}"))?;
+        let mut reader = BufReader::new(stream);
+        let mut response_line = String::new();
+        reader
+            .read_line(&mut response_line)
+            .map_err(|err| format!("Signal read: {err}"))?;
+        serde_json::from_str::<SignalResponse>(response_line.trim())
+            .map_err(|err| format!("Signal decode: {err}"))
+    }
+
+    /// Connects a blind-relayed TCP stream paired via `session_token`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if pairing fails or times out.
+    pub fn connect_relay(server: &str, session_token: &str) -> Result<TcpStream, String> {
+        let mut stream =
+            TcpStream::connect(server).map_err(|err| format!("Relay connect: {err}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let line = serde_json::to_string(&SignalRequest::RelayBind {
+            session_token: session_token.to_owned(),
+        })
+        .map_err(|err| format!("Relay encode: {err}"))?;
+        stream
+            .write_all(line.as_bytes())
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush())
+            .map_err(|err| format!("Relay write: {err}"))?;
+        let cloned = stream
+            .try_clone()
+            .map_err(|err| format!("Relay clone: {err}"))?;
+        let mut reader = BufReader::new(cloned);
+        let mut response_line = String::new();
+        reader
+            .read_line(&mut response_line)
+            .map_err(|err| format!("Relay pair read: {err}"))?;
+        match serde_json::from_str::<SignalResponse>(response_line.trim()) {
+            Ok(SignalResponse::RelayPaired) => Ok(stream),
+            Ok(other) => Err(format!("Relay unexpected response: {other:?}")),
+            Err(err) => Err(format!("Relay pair decode: {err}")),
+        }
+    }
+}
+
+/// Streams captured Windows desktop frames over an encrypted Noise channel
+/// while applying incoming remote mouse/keyboard events when `allow_input` is true.
+pub fn run_host_stream_loop<T: Transport>(
+    channel: &mut UnauthenticatedNoiseChannel<T>,
+    allow_input: bool,
+    stop: &Arc<AtomicBool>,
+) {
+    let mut capture = WindowsDesktopCapture;
+    let mut frame_id: u32 = 1;
+    while !stop.load(Ordering::Acquire) {
+        if let Ok(frame) = capture.capture()
+            && let Some(png) = encode_bgra_to_png(&frame)
+        {
+            for chunk in chunk_png_frame(frame_id, frame.width(), frame.height(), &png) {
+                if channel.send(&chunk.encode()).is_err() {
+                    stop.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            frame_id = frame_id.wrapping_add(1);
+        }
+        // Drain any pending input event from client without blocking capture cadence.
+        if let Ok(Some(bytes)) = channel.receive()
+            && let Some(msg) = WireMessage::decode(&bytes)
+        {
+            if matches!(msg, WireMessage::Disconnect) {
+                stop.store(true, Ordering::Release);
+                break;
+            }
+            if allow_input {
+                let _ = apply_remote_input(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+}
+
+/// Receives encrypted screen frames into `frame_tx` and forwards local input events
+/// from `input_rx` back to the host over the Noise channel.
+pub fn run_client_stream_loop<T: Transport>(
+    channel: &mut UnauthenticatedNoiseChannel<T>,
+    frame_tx: &SyncSender<(usize, usize, Vec<u32>)>,
+    input_rx: &Receiver<WireMessage>,
+    stop: &Arc<AtomicBool>,
+) {
+    let mut reassembler = FrameReassembler::new();
+    while !stop.load(Ordering::Acquire) {
+        while let Ok(input_msg) = input_rx.try_recv() {
+            if channel.send(&input_msg.encode()).is_err() {
+                stop.store(true, Ordering::Release);
+                return;
+            }
+        }
+        match channel.receive() {
+            Ok(Some(bytes)) => {
+                if let Some(msg) = WireMessage::decode(&bytes) {
+                    if matches!(msg, WireMessage::Disconnect) {
+                        stop.store(true, Ordering::Release);
+                        break;
+                    }
+                    if let Some(png) = reassembler.push(msg)
+                        && let Some(decoded) = decode_png_to_argb(&png)
+                    {
+                        let _ = frame_tx.try_send(decoded);
+                    }
+                }
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(16)),
+            Err(_) => {
+                stop.store(true, Ordering::Release);
+                break;
+            }
+        }
     }
 }
 

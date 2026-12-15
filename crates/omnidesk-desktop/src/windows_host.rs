@@ -567,6 +567,10 @@ struct DesktopHost {
     inbound_proof: Option<InboundProofJob>,
     pending_host_consent: Option<PendingNativeHostConsent>,
     outbound_proof: Option<OutboundProofJob>,
+    remote_frame: Option<(usize, usize, Vec<u32>)>,
+    remote_frame_rx: Option<std::sync::mpsc::Receiver<(usize, usize, Vec<u32>)>>,
+    remote_input_tx: Option<std::sync::mpsc::SyncSender<crate::remote_session::WireMessage>>,
+    live_session_stop: Option<Arc<AtomicBool>>,
 }
 
 fn copy_to_clipboard(text: &str) -> bool {
@@ -619,6 +623,34 @@ fn read_from_clipboard() -> Option<String> {
         return None;
     }
     String::from_utf8(output.stdout).ok()
+}
+
+fn blit_remote_frame(
+    buffer: &mut [u32],
+    win_w: usize,
+    win_h: usize,
+    src_w: usize,
+    src_h: usize,
+    pixels: &[u32],
+) {
+    const HEADER_H: usize = 70;
+    if win_w == 0 || win_h <= HEADER_H || src_w == 0 || src_h == 0 || pixels.len() < src_w * src_h {
+        return;
+    }
+    let dst_h = win_h - HEADER_H;
+    for dy in 0..dst_h {
+        let sy = (dy * src_h) / dst_h;
+        let dst_row = (dy + HEADER_H) * win_w;
+        let src_row = sy * src_w;
+        for dx in 0..win_w {
+            let sx = (dx * src_w) / win_w;
+            if let (Some(dst), Some(&src)) =
+                (buffer.get_mut(dst_row + dx), pixels.get(src_row + sx))
+            {
+                *dst = src;
+            }
+        }
+    }
 }
 
 impl DesktopHost {
@@ -726,6 +758,10 @@ impl DesktopHost {
             inbound_proof: None,
             pending_host_consent: None,
             outbound_proof: None,
+            remote_frame: None,
+            remote_frame_rx: None,
+            remote_input_tx: None,
+            live_session_stop: None,
         }
     }
 
@@ -1142,6 +1178,13 @@ impl DesktopHost {
             usize::try_from(height.get()).expect("window height fits usize"),
             &presentation,
         );
+        if self.shell.primary_view() == PrimaryView::Session
+            && let Some((src_w, src_h, ref pixels)) = self.remote_frame
+        {
+            let win_w = usize::try_from(width.get()).unwrap_or(0);
+            let win_h = usize::try_from(height.get()).unwrap_or(0);
+            blit_remote_frame(&mut buffer, win_w, win_h, src_w, src_h, pixels);
+        }
         buffer
             .present()
             .expect("native render buffer presentation must succeed");
@@ -1280,6 +1323,12 @@ impl DesktopHost {
             if let Some(mut adapter) = self.session_adapter.take() {
                 adapter.close();
             }
+            if let Some(stop) = self.live_session_stop.take() {
+                stop.store(true, Ordering::Release);
+            }
+            self.remote_frame = None;
+            self.remote_frame_rx = None;
+            self.remote_input_tx = None;
             self.shell.disconnect();
         } else if action == DesktopAction::AllowPermission {
             // A signed handshake and a visible prompt are independent gates.
@@ -1467,6 +1516,16 @@ impl ApplicationHandler<AccessKitEvent> for DesktopHost {
         event: WindowEvent,
     ) {
         self.poll_incoming();
+        if let Some(rx) = self.remote_frame_rx.as_ref() {
+            let mut updated = false;
+            while let Ok(frame) = rx.try_recv() {
+                self.remote_frame = Some(frame);
+                updated = true;
+            }
+            if updated {
+                self.refresh_presentation();
+            }
+        }
         if let (Some(adapter), Some(window)) = (self.adapter.as_mut(), self.window.as_ref()) {
             adapter.process_event(window, &event);
         }
@@ -1645,6 +1704,16 @@ impl ApplicationHandler<AccessKitEvent> for DesktopHost {
         self.poll_inbound_proof();
         self.poll_outbound_proof();
         self.poll_incoming();
+        if let Some(rx) = self.remote_frame_rx.as_ref() {
+            let mut updated = false;
+            while let Ok(frame) = rx.try_recv() {
+                self.remote_frame = Some(frame);
+                updated = true;
+            }
+            if updated {
+                self.refresh_presentation();
+            }
+        }
         if secure_proof_diagnostic_enabled() {
             // A TCP listener runs on another thread. Without a wake event,
             // winit's default Wait flow may sleep until the user moves the
