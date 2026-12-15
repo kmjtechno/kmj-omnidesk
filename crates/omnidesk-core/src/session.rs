@@ -100,7 +100,7 @@ impl PeerIdentity {
     /// Supports diagnosis without exposing the identity, which is what
     /// `log_scrubber::PeerSummary` records.
     #[must_use]
-    pub fn byte_len(&self) -> usize {
+    pub const fn byte_len(&self) -> usize {
         self.0.len()
     }
 }
