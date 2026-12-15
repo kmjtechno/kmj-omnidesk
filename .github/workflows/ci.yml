@@ -36,6 +36,9 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Resolved lockfile diagnostics
+        if: ${{ always() }}
+        run: git --no-pager diff --no-ext-diff -- Cargo.lock
       - name: Test
         run: cargo test --workspace --all-targets --all-features
       # M2. Both `no_unbounded_frame_queue` and
