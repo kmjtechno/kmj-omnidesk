@@ -170,9 +170,17 @@ fn native_ui_font_for_scale(scale: usize) -> Option<&'static FontArc> {
 }
 
 const fn native_text_size(scale: usize) -> f32 {
+    // Linux's DejaVu Sans has wider advances than the approved Windows
+    // typography. Fit the same reserved columns without changing the
+    // Windows sizes, panel geometry, labels, or clipping assertions.
+    let (body, heading) = if cfg!(target_os = "linux") {
+        (16.0, 19.0)
+    } else {
+        (19.0, 24.0)
+    };
     match scale {
-        0 | 1 => 19.0,
-        2 | 4 => 24.0,
+        0 | 1 => body,
+        2 | 4 => heading,
         5 => 21.0,
         6 => 30.0,
         _ => 38.0,
