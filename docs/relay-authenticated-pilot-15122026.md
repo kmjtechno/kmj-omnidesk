@@ -22,3 +22,28 @@ The relay remains blind to the subsequent opaque byte stream. Admission is not r
 - Two physical peers on different networks must verify mutual Noise, explicit host consent, denial and revocation, and signed scoped lease enforcement. Do not treat the prior private opaque handshake as that evidence.
 - Main Platform canonical Super Admin /operator/omnidesk/relay; PR #1389 superseded in source by #1407; no duplicate migrations.
 - Elite-only protected signing and release, with current exact baseline and independent restore/rollback receipts. No merchant charge or extra infrastructure cost.
+
+## Windows native private discovery candidate
+
+The desktop candidate uses `OMNIDESK_AUTHENTICATED_PILOT_ADDR` only for an
+explicit literal loopback socket with a nonzero port. An explicit
+`OMNIDESK_PEER_ADDR` continues to select a direct endpoint subject to
+existing enrolled-peer password/identity and consent checks. The native
+discovery worker no longer falls back to the unsigned legacy signaling
+server when the authenticated pilot is unavailable.
+
+Registration starts only after the real desktop listener successfully
+starts on a loopback socket. For private qualification, set
+`OMNIDESK_AUTH_PROBE_ONLY=1` and an explicit loopback
+`OMNIDESK_AUTH_PROBE_BIND`; the registered port is the configured bound
+port. Lookup checks the returned device ID and exact enrolled public key
+against the independently trusted device store, rejects non-loopback and
+zero-port endpoints, and does not use the untrusted LAN hint. Lookup
+occurs off the GUI thread, and cancellation is checked again before
+connecting to the returned endpoint.
+
+This is private discovery integration, not a public WAN relay session.
+The native reciprocal bind path, verified TLS/WSS, enrollment revocation,
+physical consent, signed license and Elite production admission are still
+separate required work. No public port, firewall, TLS proxy or production
+configuration is enabled by this change.

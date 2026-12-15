@@ -433,7 +433,6 @@ impl InboundProofJob {
 // Build the outbound request on the GUI thread, then move it into exactly
 // one bounded worker. Secrets are never included in Debug/status messages.
 struct OutboundProofRequest {
-    address: std::net::SocketAddr,
     expected_host_id: String,
     identity: DeviceIdentity,
     store: TrustedDeviceStore,
@@ -468,7 +467,6 @@ impl OutboundProofJob {
             .name("omnidesk-outbound-auth-probe".to_owned())
             .spawn(move || {
                 let OutboundProofRequest {
-                    address,
                     expected_host_id,
                     identity,
                     store,
@@ -478,9 +476,14 @@ impl OutboundProofJob {
                     frame_tx,
                     input_rx,
                 } = request;
+                let address = if worker_cancelled.load(Ordering::Acquire) {
+                    None
+                } else {
+                    resolve_target_endpoint(&expected_host_id, &identity, &store)
+                };
                 let result = if worker_cancelled.load(Ordering::Acquire) {
                     Err("Operator cancelled before connect".to_owned())
-                } else {
+                } else if let Some(address) = address {
                     match HostTransport::connect_tcp(address, std::time::Duration::from_secs(2)) {
                         Ok(transport) => match transport.configure_attended_auth_timeout() {
                             Ok(()) => match UnauthenticatedNoiseChannel::connect(transport) {
@@ -524,6 +527,8 @@ impl OutboundProofJob {
                         },
                         Err(err) => Err(format!("TCP connection rejected: {err:?}")),
                     }
+                } else {
+                    Err("No approved host endpoint found".to_owned())
                 };
                 // Never return the plaintext password to the UI or logs.
                 let _ = tx.send(result);
@@ -597,31 +602,44 @@ fn resolve_listen_target() -> Option<std::net::SocketAddr> {
     })
 }
 
-fn spawn_signal_registration(identity: &DeviceIdentity) {
-    use base64::Engine as _;
-    let device_id = identity.public_id().to_owned();
-    let public_key_b64 =
-        base64::engine::general_purpose::STANDARD.encode(identity.public_key_bytes());
+fn authenticated_pilot_address() -> Option<std::net::SocketAddr> {
+    std::env::var("OMNIDESK_AUTHENTICATED_PILOT_ADDR")
+        .ok()?
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+}
+
+fn spawn_signal_registration(identity: DeviceIdentity, listen_addr: std::net::SocketAddr) {
+    use omnidesk_core::relay_pilot_client::{PilotRequest, exchange};
+
+    if !listen_addr.ip().is_loopback() {
+        return;
+    }
+    let Some(server) = authenticated_pilot_address() else {
+        return;
+    };
     let _ = std::thread::Builder::new()
         .name("omnidesk-signal-register".to_owned())
         .spawn(move || {
-            let Some(server) = crate::remote_session::SignalClient::server_addr() else {
-                return;
-            };
-            let req = crate::remote_session::SignalRequest::Register {
-                device_id,
-                public_key_b64,
-                listen_port: 21118,
+            let request = PilotRequest::Register {
+                listen_port: listen_addr.port(),
                 lan_ip: None,
             };
             loop {
-                let _ = crate::remote_session::SignalClient::exchange(&server, &req);
+                let _ = exchange(server, &identity, &request);
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
         });
 }
 
-fn resolve_target_endpoint(expected_host_id: &str) -> Option<std::net::SocketAddr> {
+fn resolve_target_endpoint(
+    expected_host_id: &str,
+    identity: &DeviceIdentity,
+    store: &TrustedDeviceStore,
+) -> Option<std::net::SocketAddr> {
+    use omnidesk_core::relay_pilot_client::{PilotRequest, exchange, trusted_loopback_endpoint};
+
     expected_host_id
         .parse::<std::net::SocketAddr>()
         .ok()
@@ -631,22 +649,17 @@ fn resolve_target_endpoint(expected_host_id: &str) -> Option<std::net::SocketAdd
                 .and_then(|address| address.parse().ok())
         })
         .or_else(|| {
-            let server = crate::remote_session::SignalClient::server_addr()?;
-            match crate::remote_session::SignalClient::exchange(
-                &server,
-                &crate::remote_session::SignalRequest::Lookup {
-                    device_id: expected_host_id.to_owned(),
+            let server = authenticated_pilot_address()?;
+            let record = store.get(expected_host_id)?;
+            let (reply, _) = exchange(
+                server,
+                identity,
+                &PilotRequest::Lookup {
+                    peer_id: expected_host_id,
                 },
-            ) {
-                Ok(crate::remote_session::SignalResponse::PeerInfo {
-                    lan_addr,
-                    observed_addr,
-                    ..
-                }) => lan_addr
-                    .and_then(|addr| addr.parse().ok())
-                    .or_else(|| observed_addr.parse().ok()),
-                _ => None,
-            }
+            )
+            .ok()?;
+            trusted_loopback_endpoint(&reply, expected_host_id, &record.public_key)
         })
 }
 
@@ -818,15 +831,14 @@ impl DesktopHost {
             .map_or(0, |d| d.as_secs());
         // A corrupted/unwritable persisted device identity is not permission
         // to silently issue an unpinned ephemeral identity on every start.
-        if let Ok(identity) = DeviceIdentity::load_or_create(&identity_path, now) {
+        let identity = if let Ok(identity) = DeviceIdentity::load_or_create(&identity_path, now) {
             shell.set_local_device_id(identity.public_id());
-            if ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
-                spawn_signal_registration(&identity);
-            }
+            Some(identity)
         } else {
             shell.set_local_device_id("");
             shell.set_error("Device identity unavailable: cannot establish trusted sessions");
-        }
+            None
+        };
         // Generate exactly ONE authoritative OS-random temporary password
         // on the real native host. Never present a random password created
         // on a transient shell clone: the host would reject what it displays.
@@ -858,6 +870,8 @@ impl DesktopHost {
                         });
                     if result.is_err() {
                         shell.set_error("Authentication-only diagnostic listener failed to start");
+                    } else if let Some(identity) = identity {
+                        spawn_signal_registration(identity, listen_addr);
                     }
                 }
                 Err(err) => {
@@ -1034,13 +1048,6 @@ impl DesktopHost {
                 .set_error("Local signing identity unavailable; connection refused");
             return;
         };
-        let Some(address) = resolve_target_endpoint(&expected_host_id) else {
-            self.shell.disconnect();
-            self.shell.set_error(
-                "No approved host endpoint found (set OMNIDESK_PEER_ADDR or ensure signaling server is online)",
-            );
-            return;
-        };
         let tenant = std::env::var("OMNIDESK_TENANT").unwrap_or_else(|_| "kmj-omnidesk".to_owned());
         if self.shell.remote_password_input().is_empty() {
             self.shell.disconnect();
@@ -1056,7 +1063,6 @@ impl DesktopHost {
         let (frame_tx, frame_rx) = mpsc::sync_channel(4);
         let (input_tx, input_rx) = mpsc::sync_channel(64);
         match OutboundProofJob::launch(OutboundProofRequest {
-            address,
             expected_host_id,
             identity,
             store,
