@@ -321,8 +321,39 @@ pub fn decode_signed_entitlement(token: &str) -> Result<(Vec<u8>, [u8; 64]), Lic
         ));
     }
 
-    // Try compact format: payload.signature
-    if let Some((payload_str, sig_str)) = token.split_once('.') {
+    // Parse JSON containers before interpreting any dots as token delimiters.
+    if let Ok(container) = serde_json::from_str::<JsonContainer>(token) {
+        let payload_bytes = if container.payload.starts_with('{') {
+            container.payload.into_bytes()
+        } else {
+            URL_SAFE_NO_PAD
+                .decode(container.payload.as_bytes())
+                .or_else(|_| STANDARD.decode(container.payload.as_bytes()))
+                .map_err(|_| {
+                    LicensingClientError::InvalidResponseFormat(
+                        "failed to decode json container payload",
+                    )
+                })?
+        };
+
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(container.signature.as_bytes())
+            .or_else(|_| STANDARD.decode(container.signature.as_bytes()))
+            .map_err(|_| {
+                LicensingClientError::InvalidResponseFormat(
+                    "failed to decode json container signature",
+                )
+            })?;
+
+        let signature: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            LicensingClientError::InvalidResponseFormat("signature must be exactly 64 bytes")
+        })?;
+
+        return Ok((payload_bytes, signature));
+    }
+
+    // Use the final delimiter for legacy raw JSON payloads containing dots.
+    if let Some((payload_str, sig_str)) = token.rsplit_once('.') {
         let payload_bytes = URL_SAFE_NO_PAD
             .decode(payload_str.as_bytes())
             .or_else(|_| STANDARD.decode(payload_str.as_bytes()))
@@ -344,36 +375,6 @@ pub fn decode_signed_entitlement(token: &str) -> Result<(Vec<u8>, [u8; 64]), Lic
             .map_err(|_| {
                 LicensingClientError::InvalidResponseFormat(
                     "failed to decode compact signature part",
-                )
-            })?;
-
-        let signature: [u8; 64] = sig_bytes.try_into().map_err(|_| {
-            LicensingClientError::InvalidResponseFormat("signature must be exactly 64 bytes")
-        })?;
-
-        return Ok((payload_bytes, signature));
-    }
-
-    if let Ok(container) = serde_json::from_str::<JsonContainer>(token) {
-        let payload_bytes = if container.payload.starts_with('{') {
-            container.payload.into_bytes()
-        } else {
-            URL_SAFE_NO_PAD
-                .decode(container.payload.as_bytes())
-                .or_else(|_| STANDARD.decode(container.payload.as_bytes()))
-                .map_err(|_| {
-                    LicensingClientError::InvalidResponseFormat(
-                        "failed to decode json container payload",
-                    )
-                })?
-        };
-
-        let sig_bytes = URL_SAFE_NO_PAD
-            .decode(container.signature.as_bytes())
-            .or_else(|_| STANDARD.decode(container.signature.as_bytes()))
-            .map_err(|_| {
-                LicensingClientError::InvalidResponseFormat(
-                    "failed to decode json container signature",
                 )
             })?;
 
@@ -1215,6 +1216,64 @@ mod tests {
         mgr.update_verification_keys(&test_keys_discovery_json(), 1_000_000)
             .expect("valid keys discovery");
         mgr
+    }
+
+    #[test]
+    fn signed_json_container_with_dotted_contract_activates_without_reencoding() {
+        let activation_id = "55555555-5555-4555-8555-555555555555";
+        for use_canonical_names in [true, false] {
+            let mut manager = make_test_manager();
+            let token = make_signed_entitlement_token(
+                &test_server_signer(),
+                activation_id,
+                manager.device_fingerprint(),
+                manager.installation_id(),
+                1,
+                1_000_000,
+                1_000_000,
+                1_003_600,
+                1_086_400,
+                vec!["remote.interactive".to_owned()],
+                Some(2),
+            );
+            let (payload, signature) = decode_signed_entitlement(&token).expect("compact token");
+            let raw = std::str::from_utf8(&payload).expect("UTF-8 canonical payload");
+            assert!(raw.contains(LICENSE_CONTRACT_VERSION));
+            assert!(raw.contains('.'));
+            let encoded = STANDARD.encode(signature);
+            let container = if use_canonical_names {
+                serde_json::json!({
+                    "canonical_payload_utf8": raw,
+                    "signature_base64": encoded,
+                })
+            } else {
+                serde_json::json!({"payload": raw, "signature": encoded})
+            };
+            let json_token = container.to_string();
+            assert_eq!(
+                decode_signed_entitlement(&json_token).expect("JSON token"),
+                (raw.as_bytes().to_vec(), signature)
+            );
+            assert_eq!(
+                decode_signed_entitlement(&format!("{raw}.{encoded}")).expect("legacy raw token"),
+                (raw.as_bytes().to_vec(), signature)
+            );
+
+            let response = serde_json::to_vec(&ActivationResponse {
+                activation_id: activation_id.to_owned(),
+                signed_entitlement: json_token,
+                lease_expires_at: 1_003_600,
+                server_time: 1_000_000,
+                key_set_version: "keys-v1".to_owned(),
+            })
+            .expect("activation response");
+            assert_eq!(
+                manager
+                    .process_activation_response(&response, 1_000_050)
+                    .expect("verified signed JSON activation"),
+                LicenseState::Active
+            );
+        }
     }
 
     fn activated_manager_for_platform_status() -> (LicensingManager, String) {
