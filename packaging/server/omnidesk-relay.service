@@ -1,19 +1,37 @@
 [Unit]
-Description=KMJ OmniDesk Signaling and Blind Encrypted Relay Server
+Description=KMJ OmniDesk Signaling and Blind Encrypted Relay (private qualification)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-Environment=OMNIDESK_RELAY_BIND=0.0.0.0:21116
+# Public admission requires a separately reviewed authenticated transport,
+# resource controls and physical WAN qualification. Do not open the firewall.
+Environment=OMNIDESK_RELAY_BIND=127.0.0.1:21116
 ExecStart=/usr/local/bin/omnidesk-relay
-Restart=always
+DynamicUser=yes
+Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
-LimitNOFILE=65536
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=1024
+TasksMax=128
+MemoryMax=128M
+# Keep even an accidental bind override inside the local qualification boundary.
+IPAddressDeny=any
+IPAddressAllow=localhost
 
 [Install]
 WantedBy=multi-user.target
