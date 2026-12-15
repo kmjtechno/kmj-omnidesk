@@ -639,6 +639,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking listener");
         let addr = listener.local_addr().expect("address");
+        let token = STANDARD.encode([44; 32]);
         thread::scope(|scope| {
             let server = scope.spawn(|| {
                 thread::scope(|workers| {
@@ -687,7 +688,6 @@ mod tests {
             assert!(matches!(reply, PilotResponse::Error { .. }));
             assert!(stream.is_none());
 
-            let token = STANDARD.encode([44; 32]);
             let first = scope.spawn(|| {
                 exchange(
                     addr,
