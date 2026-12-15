@@ -253,26 +253,26 @@ pub fn run_server(bind_addr: &str) -> std::io::Result<()> {
         let state = Arc::clone(&state);
         let _ = thread::Builder::new().spawn(move || {
             let _permit = permit;
-            handle_client(stream, &state);
+            handle_client(&stream, &state);
         });
     }
     Ok(())
 }
 
 /// Handles one incoming signaling or blind-relay client connection.
-pub fn handle_client(stream: TcpStream, state: &RelayState) {
+pub fn handle_client(stream: &TcpStream, state: &RelayState) {
     let Ok(peer_addr) = stream.peer_addr() else {
         return;
     };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let Ok(line) = read_signal_frame(&stream) else {
+    let Ok(line) = read_signal_frame(stream) else {
         return;
     };
     let Ok(request) = serde_json::from_slice::<SignalRequest>(&line) else {
         let _ = write_response(
-            &stream,
+            stream,
             &SignalResponse::Error {
                 message: "invalid signal request".to_owned(),
             },
@@ -289,7 +289,7 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
         } => {
             if device_id.trim().is_empty() || public_key_b64.trim().is_empty() || listen_port == 0 {
                 let _ = write_response(
-                    &stream,
+                    stream,
                     &SignalResponse::Error {
                         message: "missing device_id, public_key_b64, or listen_port".to_owned(),
                     },
@@ -305,11 +305,11 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
                         message: "registration rejected".to_owned(),
                     }
                 };
-            let _ = write_response(&stream, &response);
+            let _ = write_response(stream, &response);
         }
         SignalRequest::Lookup { device_id } => {
             let response = state.lookup(&device_id);
-            let _ = write_response(&stream, &response);
+            let _ = write_response(stream, &response);
         }
         SignalRequest::RelayBind { session_token } => {
             if !(16..=128).contains(&session_token.len())
@@ -318,7 +318,7 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
             {
                 let _ = write_response(
-                    &stream,
+                    stream,
                     &SignalResponse::Error {
                         message: "invalid session_token".to_owned(),
                     },
@@ -331,9 +331,9 @@ pub fn handle_client(stream: TcpStream, state: &RelayState) {
             match state.take_or_park_relay(session_token, park_stream) {
                 Ok(Some(peer_stream)) => {
                     if write_response(&peer_stream, &SignalResponse::RelayPaired).is_ok()
-                        && write_response(&stream, &SignalResponse::RelayPaired).is_ok()
+                        && write_response(stream, &SignalResponse::RelayPaired).is_ok()
                     {
-                        bridge_streams(&peer_stream, &stream);
+                        bridge_streams(&peer_stream, stream);
                     }
                 }
                 Ok(None) => {}
@@ -517,7 +517,9 @@ mod tests {
         );
         {
             let mut waiting = state.waiting_relay.lock().expect("waiting");
-            let expired = Instant::now() - RELAY_WAIT_TTL - Duration::from_secs(1);
+            let expired = Instant::now()
+                .checked_sub(RELAY_WAIT_TTL + Duration::from_secs(1))
+                .expect("test clock supports expired timestamp");
             for (_, timestamp) in waiting.values_mut() {
                 *timestamp = expired;
             }
@@ -551,7 +553,7 @@ mod tests {
         thread::spawn(move || {
             for stream in listener.incoming().take(2).flatten() {
                 let s = Arc::clone(&server_state);
-                thread::spawn(move || handle_client(stream, &s));
+                thread::spawn(move || handle_client(&stream, &s));
             }
         });
 
