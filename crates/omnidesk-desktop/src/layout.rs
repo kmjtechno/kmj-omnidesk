@@ -542,6 +542,17 @@ impl PremiumDashboardLayout {
     }
 
     #[must_use]
+    pub const fn host_password_copy(&self) -> DashboardRect {
+        let input = self.host_password_input();
+        DashboardRect {
+            x: input.x + input.width - 74,
+            y: input.y,
+            width: 30,
+            height: input.height,
+        }
+    }
+
+    #[must_use]
     pub const fn host_password_eye(&self) -> DashboardRect {
         let input = self.host_password_input();
         DashboardRect {

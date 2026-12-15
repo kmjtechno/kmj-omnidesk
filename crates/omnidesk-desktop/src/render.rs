@@ -2433,7 +2433,7 @@ fn draw_premium_workflows(
             password.y + 10,
             &presentation.host_session_password,
             1,
-            password.width.saturating_sub(64),
+            password.width.saturating_sub(92),
             p.foreground,
         );
     } else {
@@ -2446,6 +2446,13 @@ fn draw_premium_workflows(
             );
         }
     }
+    let pwd_copy = layout.host_password_copy();
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Copy,
+        (pwd_copy.x + 4, pwd_copy.y + 9, 22, 22),
+        p.foreground,
+    );
     let eye = layout.host_password_eye();
     draw_reference_icon(
         canvas,

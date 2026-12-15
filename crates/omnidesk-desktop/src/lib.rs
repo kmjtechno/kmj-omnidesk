@@ -624,6 +624,9 @@ fn premium_action_at_point(
         if !shell.local_device_id().is_empty() && premium.local_id_copy().contains(x, y) {
             return Some(DesktopAction::CopyYourId);
         }
+        if premium.host_password_copy().contains(x, y) {
+            return Some(DesktopAction::CopySessionPassword);
+        }
         if premium.host_password_eye().contains(x, y) {
             return Some(DesktopAction::TogglePasswordVisibility);
         }
@@ -2257,6 +2260,11 @@ mod tests {
         let copy_rect = layout.your_id_copy_btn_rect();
         let copy_action = action_at_point(&shell, 1419, 611, copy_rect.x + 5, copy_rect.y + 5);
         assert_eq!(copy_action, Some(DesktopAction::CopyYourId));
+        let premium =
+            layout::PremiumDashboardLayout::for_window(1672, 941).expect("premium layout");
+        let pwd_copy = premium.host_password_copy();
+        let pwd_copy_action = action_at_point(&shell, 1672, 941, pwd_copy.x + 10, pwd_copy.y + 10);
+        assert_eq!(pwd_copy_action, Some(DesktopAction::CopySessionPassword));
         apply_action(&mut shell, copy_action.unwrap());
         assert!(shell.last_error().unwrap().contains("KMJ-123-456-789"));
 
