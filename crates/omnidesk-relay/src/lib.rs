@@ -20,6 +20,8 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+pub mod authenticated;
+
 const MAX_LINE_BYTES: usize = 2048;
 const MAX_REGISTRATIONS: usize = 1024;
 const MAX_WAITING_RELAYS: usize = 64;
