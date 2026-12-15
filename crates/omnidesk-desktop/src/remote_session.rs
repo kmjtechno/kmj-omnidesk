@@ -294,11 +294,122 @@ pub enum SignalResponse {
 /// Lightweight signaling + blind-relay client for `omnidesk-relay`.
 pub struct SignalClient;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MainPlatformRelaySettings {
+    pub version: u32,
+    pub relay_enabled: bool,
+    pub relay_url: Option<String>,
+    pub relay_lite_mode: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MainPlatformKeysResponse {
+    pub protocol_version: String,
+    pub contract_version: String,
+    pub product_id: String,
+    pub algorithm: String,
+    pub keys: Vec<serde_json::Value>,
+}
+
+/// Local-first HTTPS client for KMJ Main Platform relay discovery & Licensing Hub.
+pub struct MainPlatformClient;
+
+impl MainPlatformClient {
+    pub const BASE_URL: &'static str = "https://kmjtechno.com";
+    pub const SETTINGS_PATH: &'static str = "/api/v1/omnidesk/settings";
+    pub const KEYS_PATH: &'static str = "/api/v1/licensing/keys";
+    pub const ACTIVATIONS_PATH: &'static str = "/api/v1/licensing/omnidesk/activations";
+    pub const RENEW_PATH: &'static str = "/api/v1/licensing/omnidesk/leases/renew";
+
+    /// Fetches `/api/v1/omnidesk/settings` from Main Platform.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTPS request fails or returns invalid JSON.
+    pub fn fetch_relay_settings() -> Result<MainPlatformRelaySettings, String> {
+        let url = format!("{}{}", Self::BASE_URL, Self::SETTINGS_PATH);
+        let body = http_request("GET", &url, None)?;
+        serde_json::from_str::<MainPlatformRelaySettings>(&body)
+            .map_err(|err| format!("Main Platform settings decode: {err}"))
+    }
+
+    /// Fetches `/api/v1/licensing/keys` from Main Platform.
+    ///
+    /// # Errors
+    /// Returns an error if the HTTPS request fails or returns invalid JSON.
+    pub fn fetch_licensing_keys() -> Result<MainPlatformKeysResponse, String> {
+        let url = format!("{}{}", Self::BASE_URL, Self::KEYS_PATH);
+        let body = http_request("GET", &url, None)?;
+        serde_json::from_str::<MainPlatformKeysResponse>(&body)
+            .map_err(|err| format!("Main Platform keys decode: {err}"))
+    }
+
+    /// Sends a JSON POST request to a Main Platform licensing endpoint (`ACTIVATIONS_PATH` or `RENEW_PATH`).
+    ///
+    /// # Errors
+    /// Returns an error if the HTTPS request fails or returns invalid JSON.
+    pub fn post_json(path: &str, payload: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let url = format!("{}{}", Self::BASE_URL, path);
+        let body_str =
+            serde_json::to_string(payload).map_err(|err| format!("JSON encode: {err}"))?;
+        let resp = http_request("POST", &url, Some(&body_str))?;
+        serde_json::from_str::<serde_json::Value>(&resp)
+            .map_err(|err| format!("Main Platform response decode: {err}"))
+    }
+}
+
+fn http_request(method: &str, url: &str, body: Option<&str>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let curl = std::env::var_os("SystemRoot")
+            .map_or_else(
+                || std::path::PathBuf::from(r"C:\Windows"),
+                std::path::PathBuf::from,
+            )
+            .join("System32")
+            .join("curl.exe");
+        let mut cmd = std::process::Command::new(curl);
+        cmd.args(["-sS", "--max-time", "5", "-X", method, url]);
+        if let Some(json_body) = body {
+            cmd.args(["-H", "Content-Type: application/json", "-d", json_body]);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let output = cmd
+            .output()
+            .map_err(|err| format!("HTTPS invoke failed: {err}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "HTTPS request failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        String::from_utf8(output.stdout).map_err(|err| format!("HTTPS UTF-8 error: {err}"))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (method, url, body);
+        Err("HTTPS client only configured on Windows".to_owned())
+    }
+}
+
 impl SignalClient {
-    /// Returns the configured signaling server (`OMNIDESK_SIGNAL_SERVER` or `kmjtechno.com:21116`).
+    /// Returns the configured signaling server (`OMNIDESK_SIGNAL_SERVER`, Main Platform discovery, or `kmjtechno.com:21116`).
     #[must_use]
     pub fn server_addr() -> String {
-        std::env::var("OMNIDESK_SIGNAL_SERVER").unwrap_or_else(|_| "kmjtechno.com:21116".to_owned())
+        if let Ok(explicit) = std::env::var("OMNIDESK_SIGNAL_SERVER")
+            && !explicit.trim().is_empty()
+        {
+            return explicit;
+        }
+        if let Ok(settings) = MainPlatformClient::fetch_relay_settings()
+            && settings.relay_enabled
+            && let Some(url) = settings.relay_url
+            && !url.trim().is_empty()
+        {
+            return url;
+        }
+        "kmjtechno.com:21116".to_owned()
     }
 
     /// Sends one signaling request (`Register` or `Lookup`) and reads the JSON response.
@@ -484,5 +595,22 @@ mod tests {
         let (w, h, pixels) = decode_png_to_argb(&complete).expect("argb");
         assert_eq!((w, h), (2, 1));
         assert_eq!(pixels, vec![0x000a_141e, 0x0028_323c]);
+    }
+
+    #[test]
+    fn main_platform_settings_and_keys_deserialize() {
+        let settings: MainPlatformRelaySettings = serde_json::from_str(
+            r#"{"version":1,"relay_enabled":true,"relay_url":"kmjtechno.com:21116","relay_lite_mode":false}"#,
+        )
+        .expect("settings");
+        assert!(settings.relay_enabled);
+        assert_eq!(settings.relay_url.as_deref(), Some("kmjtechno.com:21116"));
+
+        let keys: MainPlatformKeysResponse = serde_json::from_str(
+            r#"{"protocol_version":"KSLP-v1","contract_version":"kmj.omnidesk.license.v1","product_id":"KMJ_OMNIDESK","algorithm":"Ed25519","keys":[]}"#,
+        )
+        .expect("keys");
+        assert_eq!(keys.product_id, "KMJ_OMNIDESK");
+        assert_eq!(keys.algorithm, "Ed25519");
     }
 }

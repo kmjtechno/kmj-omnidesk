@@ -700,6 +700,59 @@ fn read_from_clipboard() -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+fn winit_key_to_vk(key: &winit::keyboard::Key) -> Option<u16> {
+    use winit::keyboard::{Key, NamedKey};
+    match key {
+        Key::Named(named) => match named {
+            NamedKey::Backspace => Some(0x08),
+            NamedKey::Tab => Some(0x09),
+            NamedKey::Enter => Some(0x0D),
+            NamedKey::Shift => Some(0x10),
+            NamedKey::Control => Some(0x11),
+            NamedKey::Alt => Some(0x12),
+            NamedKey::Escape => Some(0x1B),
+            NamedKey::Space => Some(0x20),
+            NamedKey::PageUp => Some(0x21),
+            NamedKey::PageDown => Some(0x22),
+            NamedKey::End => Some(0x23),
+            NamedKey::Home => Some(0x24),
+            NamedKey::ArrowLeft => Some(0x25),
+            NamedKey::ArrowUp => Some(0x26),
+            NamedKey::ArrowRight => Some(0x27),
+            NamedKey::ArrowDown => Some(0x28),
+            NamedKey::Delete => Some(0x2E),
+            NamedKey::F1 => Some(0x70),
+            NamedKey::F2 => Some(0x71),
+            NamedKey::F3 => Some(0x72),
+            NamedKey::F4 => Some(0x73),
+            NamedKey::F5 => Some(0x74),
+            NamedKey::F6 => Some(0x75),
+            NamedKey::F7 => Some(0x76),
+            NamedKey::F8 => Some(0x77),
+            NamedKey::F9 => Some(0x78),
+            NamedKey::F10 => Some(0x79),
+            NamedKey::F11 => Some(0x7A),
+            NamedKey::F12 => Some(0x7B),
+            _ => None,
+        },
+        Key::Character(text) => {
+            let ch = text.chars().next()?;
+            match ch {
+                'a'..='z' => Some(u16::from(ch.to_ascii_uppercase() as u8)),
+                'A'..='Z' | '0'..='9' => Some(u16::from(ch as u8)),
+                ' ' => Some(0x20),
+                '-' | '_' => Some(0xBD),
+                '=' | '+' => Some(0xBB),
+                '.' | '>' => Some(0xBE),
+                ',' | '<' => Some(0xBC),
+                '/' | '?' => Some(0xBF),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn blit_remote_frame(
     buffer: &mut [u32],
     win_w: usize,
@@ -1717,6 +1770,19 @@ impl ApplicationHandler<AccessKitEvent> for DesktopHost {
                         self.shell.set_remote_password_focused(false);
                         self.refresh_presentation();
                     }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if self.shell.primary_view() == PrimaryView::Session
+                    && self.remote_input_tx.is_some() =>
+            {
+                if let Some(key_code) = winit_key_to_vk(&event.logical_key)
+                    && let Some(tx) = self.remote_input_tx.as_ref()
+                {
+                    let _ = tx.try_send(crate::remote_session::WireMessage::KeyEvent {
+                        key_code,
+                        pressed: event.state == ElementState::Pressed,
+                    });
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
