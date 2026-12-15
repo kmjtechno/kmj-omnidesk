@@ -156,8 +156,14 @@ pub fn exchange(
     let valid = matches!(
         (request, &reply),
         (_, PilotResponse::Error { .. })
-            | (PilotRequest::Register { .. }, PilotResponse::Registered { .. })
-            | (PilotRequest::Lookup { .. }, PilotResponse::PeerInfo { .. } | PilotResponse::NotFound)
+            | (
+                PilotRequest::Register { .. },
+                PilotResponse::Registered { .. }
+            )
+            | (
+                PilotRequest::Lookup { .. },
+                PilotResponse::PeerInfo { .. } | PilotResponse::NotFound
+            )
             | (PilotRequest::Bind { .. }, PilotResponse::RelayPaired)
     );
     if !valid {
@@ -204,7 +210,14 @@ mod tests {
     fn public_endpoint_is_denied_before_connecting() {
         let identity = DeviceIdentity::from_seed(&[19; 32]);
         let request = PilotRequest::Lookup { peer_id: "peer" };
-        let result = exchange("192.0.2.1:21116".parse().expect("address"), &identity, &request);
-        assert_eq!(result.expect_err("deny").kind(), io::ErrorKind::PermissionDenied);
+        let result = exchange(
+            "192.0.2.1:21116".parse().expect("address"),
+            &identity,
+            &request,
+        );
+        assert_eq!(
+            result.expect_err("deny").kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }
