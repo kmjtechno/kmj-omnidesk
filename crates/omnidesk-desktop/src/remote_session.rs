@@ -5,14 +5,14 @@
 //! chunked PNG screen frames from Host to Client and input events back.
 
 use std::{
-    io::{BufRead, BufReader, Cursor, Write},
-    net::TcpStream,
+    io::{Cursor, Read, Write},
+    net::{SocketAddr, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use image::{
@@ -400,58 +400,83 @@ fn http_request(method: &str, url: &str, body: Option<&str>) -> Result<String, S
     }
 }
 
+// Legacy plaintext signaling is private loopback QA only. Never reinterpret
+// managed WSS metadata as a TCP endpoint or downgrade on discovery failure.
+fn private_signal_addr(value: &str) -> Option<SocketAddr> {
+    value
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+}
+
+fn connect_private_signal(server: &str) -> Result<TcpStream, String> {
+    let addr = private_signal_addr(server).ok_or("Public plaintext signaling is disabled")?;
+    TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|err| format!("Signal connect: {err}"))
+}
+
+// Read only the bounded response frame, never consume subsequent Noise bytes.
+fn read_signal_response(
+    mut stream: &TcpStream,
+    timeout: Duration,
+) -> Result<SignalResponse, String> {
+    let deadline = Instant::now() + timeout;
+    let mut frame = Vec::with_capacity(2048);
+    let mut byte = [0_u8; 1];
+    for _ in 0..2048 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Signal deadline exceeded".to_owned());
+        }
+        stream
+            .set_read_timeout(Some(remaining))
+            .and_then(|()| stream.read_exact(&mut byte))
+            .map_err(|err| format!("Signal read: {err}"))?;
+        if byte[0] == b'\n' {
+            return serde_json::from_slice(&frame)
+                .map_err(|err| format!("Signal decode: {err}"));
+        }
+        frame.push(byte[0]);
+    }
+    Err("Signal response too large".to_owned())
+}
+
 impl SignalClient {
-    /// Returns the configured signaling server (`OMNIDESK_SIGNAL_SERVER`, Main Platform discovery, or `kmjtechno.com:21116`).
+    /// Returns an explicitly configured private loopback QA address, if any.
+    /// Managed WSS requires a separate authenticated transport implementation.
     #[must_use]
-    pub fn server_addr() -> String {
-        if let Ok(explicit) = std::env::var("OMNIDESK_SIGNAL_SERVER")
-            && !explicit.trim().is_empty()
-        {
-            return explicit;
-        }
-        if let Ok(settings) = MainPlatformClient::fetch_relay_settings()
-            && settings.relay_enabled
-            && let Some(url) = settings.relay_url
-            && !url.trim().is_empty()
-        {
-            return url;
-        }
-        "kmjtechno.com:21116".to_owned()
+    pub fn server_addr() -> Option<String> {
+        let explicit = std::env::var("OMNIDESK_SIGNAL_SERVER").ok()?;
+        private_signal_addr(&explicit).map(|addr| addr.to_string())
     }
 
-    /// Sends one signaling request (`Register` or `Lookup`) and reads the JSON response.
+    /// Sends one private legacy signaling request.
     ///
     /// # Errors
-    /// Returns a human-readable error if the relay server is unreachable or returns invalid JSON.
+    /// Returns an error if the address is not loopback or the response is invalid.
     pub fn exchange(server: &str, request: &SignalRequest) -> Result<SignalResponse, String> {
-        let mut stream =
-            TcpStream::connect(server).map_err(|err| format!("Signal connect: {err}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut stream = connect_private_signal(server)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| format!("Signal timeout: {err}"))?;
         let line = serde_json::to_string(request).map_err(|err| format!("Signal encode: {err}"))?;
         stream
             .write_all(line.as_bytes())
             .and_then(|()| stream.write_all(b"\n"))
             .and_then(|()| stream.flush())
             .map_err(|err| format!("Signal write: {err}"))?;
-        let mut reader = BufReader::new(stream);
-        let mut response_line = String::new();
-        reader
-            .read_line(&mut response_line)
-            .map_err(|err| format!("Signal read: {err}"))?;
-        serde_json::from_str::<SignalResponse>(response_line.trim())
-            .map_err(|err| format!("Signal decode: {err}"))
+        read_signal_response(&stream, Duration::from_secs(5))
     }
 
-    /// Connects a blind-relayed TCP stream paired via `session_token`.
+    /// Connects a private blind-relayed TCP stream paired via `session_token`.
     ///
     /// # Errors
-    /// Returns a human-readable error if pairing fails or times out.
+    /// Returns an error if the address is not loopback or pairing fails.
     pub fn connect_relay(server: &str, session_token: &str) -> Result<TcpStream, String> {
-        let mut stream =
-            TcpStream::connect(server).map_err(|err| format!("Relay connect: {err}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let mut stream = connect_private_signal(server)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|err| format!("Relay timeout: {err}"))?;
         let line = serde_json::to_string(&SignalRequest::RelayBind {
             session_token: session_token.to_owned(),
         })
@@ -461,18 +486,9 @@ impl SignalClient {
             .and_then(|()| stream.write_all(b"\n"))
             .and_then(|()| stream.flush())
             .map_err(|err| format!("Relay write: {err}"))?;
-        let cloned = stream
-            .try_clone()
-            .map_err(|err| format!("Relay clone: {err}"))?;
-        let mut reader = BufReader::new(cloned);
-        let mut response_line = String::new();
-        reader
-            .read_line(&mut response_line)
-            .map_err(|err| format!("Relay pair read: {err}"))?;
-        match serde_json::from_str::<SignalResponse>(response_line.trim()) {
-            Ok(SignalResponse::RelayPaired) => Ok(stream),
-            Ok(other) => Err(format!("Relay unexpected response: {other:?}")),
-            Err(err) => Err(format!("Relay pair decode: {err}")),
+        match read_signal_response(&stream, Duration::from_secs(15))? {
+            SignalResponse::RelayPaired => Ok(stream),
+            _ => Err("Relay pairing rejected".to_owned()),
         }
     }
 }
@@ -631,13 +647,35 @@ mod tests {
     }
 
     #[test]
+    fn legacy_signal_rejects_public_and_wss_without_network_io() {
+        for value in [
+            "",
+            "kmjtechno.com:21116",
+            "wss://relay.kmjtechno.com/relay",
+            "192.0.2.1:21116",
+            "127.0.0.1:0",
+        ] {
+            assert!(private_signal_addr(value).is_none());
+            assert!(SignalClient::exchange(
+                value,
+                &SignalRequest::Lookup {
+                    device_id: "test".to_owned(),
+                },
+            )
+            .is_err());
+        }
+        assert!(private_signal_addr("127.0.0.1:21116").is_some());
+        assert!(private_signal_addr("[::1]:21116").is_some());
+    }
+
+    #[test]
     fn main_platform_settings_and_keys_deserialize() {
         let settings: MainPlatformRelaySettings = serde_json::from_str(
-            r#"{"version":1,"relay_enabled":true,"relay_url":"kmjtechno.com:21116","relay_lite_mode":false}"#,
+            r#"{"version":1,"relay_enabled":true,"relay_url":"wss://relay.kmjtechno.com/relay","relay_lite_mode":false}"#,
         )
         .expect("settings");
         assert!(settings.relay_enabled);
-        assert_eq!(settings.relay_url.as_deref(), Some("kmjtechno.com:21116"));
+        assert_eq!(settings.relay_url.as_deref(), Some("wss://relay.kmjtechno.com/relay"));
 
         let keys: MainPlatformKeysResponse = serde_json::from_str(
             r#"{"protocol_version":"KSLP-v1","contract_version":"kmj.omnidesk.license.v1","product_id":"KMJ_OMNIDESK","algorithm":"Ed25519","keys":[]}"#,
