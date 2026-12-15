@@ -20,11 +20,10 @@ use image::{
     codecs::png::{CompressionType, FilterType, PngEncoder},
 };
 use omnidesk_core::{
-    media::{CaptureAdapter, Frame},
-    noise_encrypted_transport::UnauthenticatedNoiseChannel,
-    transport::Transport,
-    windows_capture::WindowsDesktopCapture,
+    media::Frame, noise_encrypted_transport::UnauthenticatedNoiseChannel, transport::Transport,
 };
+#[cfg(windows)]
+use omnidesk_core::{media::CaptureAdapter, windows_capture::WindowsDesktopCapture};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_CHUNK_PAYLOAD: usize = 48_000;
@@ -492,6 +491,7 @@ impl SignalClient {
     }
 }
 
+#[cfg(windows)]
 fn frame_fingerprint(data: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for &byte in data.iter().step_by(64) {
@@ -503,6 +503,7 @@ fn frame_fingerprint(data: &[u8]) -> u64 {
 
 /// Streams captured Windows desktop frames over an encrypted Noise channel
 /// while applying incoming remote mouse/keyboard events when `allow_input` is true.
+#[cfg(windows)]
 pub fn run_host_stream_loop<T: Transport>(
     channel: &mut UnauthenticatedNoiseChannel<T>,
     allow_input: bool,
