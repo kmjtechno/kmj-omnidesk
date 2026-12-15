@@ -486,14 +486,10 @@ mod tests {
         let state = PilotState::default();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
-        thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                for _ in 0..3 {
-                    let (stream, _) = listener.accept().expect("accept");
-                    handle(&stream, &policy, &state);
-                }
-            });
-            let register = TcpStream::connect(address).expect("register");
+        let register = TcpStream::connect(address).expect("register");
+        let (server, _) = listener.accept().expect("accept");
+        let proof = thread::scope(|scope| {
+            let worker = scope.spawn(|| handle(&server, &policy, &state));
             let proof = send_signed_request(
                 &register,
                 &a,
@@ -505,15 +501,26 @@ mod tests {
                 serde_json::from_slice::<SignalResponse>(&response).expect("response JSON"),
                 SignalResponse::Registered { .. }
             ));
+            worker.join().expect("server");
+            proof
+        });
 
-            let lookup = TcpStream::connect(address).expect("lookup");
+        let lookup = TcpStream::connect(address).expect("lookup");
+        let (server, _) = listener.accept().expect("accept");
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| handle(&server, &policy, &state));
             send_signed_request(&lookup, &b, "B", r#"{"type":"lookup","peer_id":"A"}"#);
             let response = read_signal_frame(&lookup).expect("lookup response");
             let response =
                 serde_json::from_slice::<serde_json::Value>(&response).expect("response JSON");
             assert_eq!(response["device_id"], "A");
+            worker.join().expect("server");
+        });
 
-            let mut replay = TcpStream::connect(address).expect("replay");
+        let mut replay = TcpStream::connect(address).expect("replay");
+        let (server, _) = listener.accept().expect("accept");
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| handle(&server, &policy, &state));
             read_signal_frame(&replay).expect("fresh challenge");
             replay.write_all(&proof).expect("replayed proof");
             let response = read_signal_frame(&replay).expect("replay response");
