@@ -1421,6 +1421,9 @@ dependencies = [
  "font8x8",
  "image",
  "omnidesk-core",
+ "omnidesk-win-input",
+ "serde",
+ "serde_json",
  "softbuffer",
  "winit",
 ]
@@ -1437,6 +1440,21 @@ dependencies = [
 [[package]]
 name = "omnidesk-protocol"
 version = "0.0.1"
+
+[[package]]
+name = "omnidesk-relay"
+version = "0.0.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "omnidesk-win-input"
+version = "0.0.1"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "once_cell"
