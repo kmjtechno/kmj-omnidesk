@@ -5,6 +5,8 @@ members = [
     "crates/omnidesk-protocol",
     "crates/omnidesk-desktop",
     "crates/omnidesk-m4-validator",
+    "crates/omnidesk-relay",
+    "crates/omnidesk-win-input",
 ]
 
 [workspace.package]

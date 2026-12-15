@@ -10,6 +10,7 @@ rust-version.workspace = true
 
 [dependencies]
 omnidesk-core = { path = "../omnidesk-core" }
+omnidesk-win-input = { path = "../omnidesk-win-input" }
 font8x8 = "0.3.1"
 ab_glyph = "0.2.32"
 accesskit = "0.25.1"

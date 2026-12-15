@@ -9,6 +9,7 @@ pub mod accesskit_tree;
 pub mod brand;
 pub mod layout;
 mod premium_icons;
+pub mod remote_session;
 pub mod render;
 
 pub use layout::{LockedDashboardLayout, PremiumDashboardLayout, ShellLayout};
