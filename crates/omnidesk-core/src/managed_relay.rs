@@ -17,7 +17,7 @@ use crate::{
 use tungstenite::{
     Message, WebSocket, http::Uri, protocol::WebSocketConfig, stream::MaybeTlsStream,
 };
-use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 
 const SETTINGS_URL: &str = "https://kmjtechno.com/api/v1/omnidesk/settings";
 const IO_LIMIT: Duration = Duration::from_secs(3);
@@ -47,14 +47,23 @@ impl ManagedRelay {
     /// # Errors
     /// Fails closed when settings are disabled, invalid, or unavailable.
     pub fn fetch() -> io::Result<Self> {
+        let native = rustls_native_certs::load_native_certs();
+        if native.certs.is_empty() || !native.errors.is_empty() {
+            return Err(io::Error::from(ErrorKind::InvalidData));
+        }
+        let roots: Vec<_> = native
+            .certs
+            .iter()
+            .map(|cert| Certificate::from_der(cert.as_ref()))
+            .collect();
         let agent = ureq::Agent::config_builder()
             .tls_config(
                 TlsConfig::builder()
                     .provider(TlsProvider::Rustls)
                     .unversioned_rustls_crypto_provider(Arc::new(
-                        rustls::crypto::ring::default_provider(),
+                        rustls::crypto::aws_lc_rs::default_provider(),
                     ))
-                    .root_certs(RootCerts::PlatformVerifier)
+                    .root_certs(RootCerts::new_with_certs(&roots))
                     .build(),
             )
             .max_redirects(0)
