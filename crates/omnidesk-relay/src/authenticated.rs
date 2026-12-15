@@ -617,6 +617,23 @@ mod tests {
         });
     }
 
+    fn accept_test_client(listener: &TcpListener) -> TcpStream {
+        let deadline = Instant::now() + SIGNAL_DEADLINE;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "accept deadline");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+    }
+
     #[test]
     fn native_client_interoperates_with_enrolled_relay() {
         use omnidesk_core::{
@@ -646,18 +663,7 @@ mod tests {
             let server = scope.spawn(|| {
                 thread::scope(|workers| {
                     for _ in 0..5 {
-                        let deadline = Instant::now() + SIGNAL_DEADLINE;
-                        let stream = loop {
-                            match listener.accept() {
-                                Ok((stream, _)) => break stream,
-                                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                    assert!(Instant::now() < deadline, "accept deadline");
-                                    thread::sleep(Duration::from_millis(5));
-                                }
-                                Err(error) => panic!("accept: {error}"),
-                            }
-                        };
-                        stream.set_nonblocking(false).expect("blocking stream");
+                        let stream = accept_test_client(&listener);
                         let policy = &policy;
                         let state = &state;
                         workers.spawn(move || handle(&stream, policy, state));
