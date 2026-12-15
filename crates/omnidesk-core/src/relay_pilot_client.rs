@@ -173,6 +173,33 @@ pub fn exchange(
     Ok((reply, paired.then_some(stream)))
 }
 
+/// Resolve an enrolled peer only when the reply matches its independently
+/// pinned identity and key. The private pilot may return loopback endpoints
+/// only; LAN/WAN discovery requires a separately qualified transport policy.
+#[must_use]
+pub fn trusted_loopback_endpoint(
+    reply: &PilotResponse,
+    expected_id: &str,
+    expected_key: &[u8; 32],
+) -> Option<SocketAddr> {
+    let PilotResponse::PeerInfo {
+        device_id,
+        public_key_b64,
+        observed_addr,
+        ..
+    } = reply
+    else {
+        return None;
+    };
+    if device_id != expected_id || *public_key_b64 != STANDARD.encode(expected_key) {
+        return None;
+    }
+    observed_addr
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|addr| addr.ip().is_loopback() && addr.port() != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +231,33 @@ mod tests {
         assert!(key.verify_strict(&proof, &signature).is_ok());
         proof[DOMAIN.len()] ^= 1;
         assert!(key.verify_strict(&proof, &signature).is_err());
+    }
+
+    #[test]
+    fn discovery_requires_exact_pinned_identity_and_loopback() {
+        let identity = DeviceIdentity::from_seed(&[52; 32]);
+        let key = identity.public_key_bytes();
+        let reply = |id: &str, bytes: &[u8; 32], address: &str| PilotResponse::PeerInfo {
+            device_id: id.to_owned(),
+            public_key_b64: STANDARD.encode(bytes),
+            observed_addr: address.to_owned(),
+            lan_addr: Some("192.0.2.1:21118".to_owned()),
+        };
+        let id = identity.public_id();
+        let valid = reply(id, &key, "127.0.0.1:21118");
+        assert_eq!(
+            trusted_loopback_endpoint(&valid, id, &key),
+            Some("127.0.0.1:21118".parse().expect("address"))
+        );
+        for invalid in [
+            reply("wrong", &key, "127.0.0.1:21118"),
+            reply(id, &[0; 32], "127.0.0.1:21118"),
+            reply(id, &key, "192.0.2.1:21118"),
+            reply(id, &key, "127.0.0.1:0"),
+        ] {
+            assert!(trusted_loopback_endpoint(&invalid, id, &key).is_none());
+        }
+        assert!(trusted_loopback_endpoint(&PilotResponse::NotFound, id, &key).is_none());
     }
 
     #[test]
