@@ -418,138 +418,197 @@ impl PremiumDashboardLayout {
         if width < 1420 || height < 850 {
             return None;
         }
-        // At 1672x941 the owner reference has a 260px navigation rail,
-        // a 348px right inspector and workflow cards beginning at x=280.
-        // Pointer hitboxes and renderer share these exact rectangles.
-        let navigation_width = (width * 16 / 100).clamp(240, 260);
-        let right_width = (width * 21 / 100).clamp(315, 348);
-        let right_margin = width.div_ceil(42).clamp(28, 40);
-        let main_x = navigation_width + 20;
-        let right_x = width.saturating_sub(right_width + right_margin);
-        let main_width = right_x.saturating_sub(main_x + 16);
-        if main_width < 780 {
-            return None;
-        }
-        let main_half = main_width / 2;
-        let second_x = main_x + main_half + 22;
-        let second_width = main_width.saturating_sub(main_half + 32);
-        let footer_y = height.saturating_sub(79);
-        let lower_height = footer_y.saturating_sub(649 + 17);
-        let rect = |x, y, width, height| DashboardRect {
-            x,
-            y,
-            width,
-            height,
+        // Measured panel outlines from the immutable approved 1672x941 master.
+        // Scale endpoints together so shared render/input rectangles retain gaps.
+        let rect = |x: usize, y: usize, w: usize, h: usize| DashboardRect {
+            x: x.saturating_mul(width) / V7_ART_WIDTH,
+            y: y.saturating_mul(height) / V7_ART_HEIGHT,
+            width: (x + w).saturating_mul(width) / V7_ART_WIDTH
+                - x.saturating_mul(width) / V7_ART_WIDTH,
+            height: (y + h).saturating_mul(height) / V7_ART_HEIGHT
+                - y.saturating_mul(height) / V7_ART_HEIGHT,
         };
         Some(Self {
-            header_height: 70,
-            navigation: rect(0, 70, navigation_width, height.saturating_sub(70)),
-            hero: rect(navigation_width.saturating_sub(2), 70, main_width + 40, 178),
-            share: rect(main_x, 249, main_half, 266),
-            connect: rect(second_x, 249, second_width, 266),
-            features: rect(main_x, 533, main_width, 98),
-            devices: rect(main_x, 649, main_half, lower_height),
-            sessions: rect(second_x, 649, second_width, lower_height),
-            license: rect(right_x, 101, right_width, 204),
-            health: rect(right_x, 321, right_width, 194),
-            quick_actions: rect(right_x, 533, right_width, footer_y.saturating_sub(533 + 18)),
-            // The approved status surface is inset from both app edges,
-            // rather than painting a full-width flat strip.
-            footer: rect(
-                navigation_width + 20,
-                footer_y,
-                width.saturating_sub(navigation_width + 20 + right_margin),
-                60,
-            ),
+            header_height: 70 * height / V7_ART_HEIGHT,
+            navigation: rect(0, 70, 263, 871),
+            hero: rect(263, 70, 1027, 179),
+            share: rect(284, 253, 503, 269),
+            connect: rect(808, 253, 468, 269),
+            features: rect(284, 539, 1002, 102),
+            devices: rect(285, 658, 505, 197),
+            sessions: rect(809, 658, 477, 197),
+            license: rect(1303, 103, 354, 205),
+            health: rect(1303, 326, 354, 195),
+            quick_actions: rect(1303, 539, 354, 316),
+            footer: rect(285, 873, 1372, 59),
         })
     }
 
     #[must_use]
     pub const fn nav_row(&self, index: usize) -> DashboardRect {
         DashboardRect {
-            x: self.navigation.x + 10,
-            y: self.navigation.y + 27 + index.saturating_mul(44),
-            width: self.navigation.width.saturating_sub(20),
-            height: 38,
+            x: self.navigation.x + 8,
+            y: self.navigation.y + 38 + index.saturating_mul(49),
+            width: self.navigation.width.saturating_sub(8),
+            height: 48,
         }
     }
 
     #[must_use]
+    pub const fn local_id_input(&self) -> DashboardRect {
+        DashboardRect {
+            x: self.share.x + 28,
+            y: self.share.y + 90,
+            width: self.share.width.saturating_sub(48),
+            height: 40,
+        }
+    }
+    #[must_use]
+    pub const fn host_password_input(&self) -> DashboardRect {
+        DashboardRect {
+            x: self.share.x + 28,
+            y: self.share.y + 162,
+            width: self.share.width.saturating_sub(97),
+            height: 40,
+        }
+    }
+    #[must_use]
+    pub const fn header_button(width: usize, index: usize) -> DashboardRect {
+        let (offset, button_width) = match index {
+            0 => (362, 48),
+            1 => (298, 44),
+            2 => (236, 44),
+            3 => (154, 44),
+            4 => (104, 44),
+            _ => (52, 44),
+        };
+        DashboardRect {
+            x: width.saturating_sub(offset),
+            y: 8,
+            width: button_width,
+            height: 50,
+        }
+    }
+    #[must_use]
+    pub const fn information_close(&self) -> DashboardRect {
+        DashboardRect {
+            x: self.features.x + self.features.width - 48,
+            y: self.share.y + 18,
+            width: 30,
+            height: 30,
+        }
+    }
+    #[must_use]
+    pub const fn license_button(&self) -> DashboardRect {
+        DashboardRect {
+            x: self.license.x + 18,
+            y: self.license.y + 160,
+            width: self.license.width - 36,
+            height: 35,
+        }
+    }
+    #[must_use]
+    pub const fn view_all_button(&self, sessions: bool) -> DashboardRect {
+        let card = if sessions {
+            self.sessions
+        } else {
+            self.devices
+        };
+        DashboardRect {
+            x: card.x + card.width - 100,
+            y: card.y + 6,
+            width: 82,
+            height: 30,
+        }
+    }
+    #[must_use]
+    pub const fn remote_id_copy(&self) -> DashboardRect {
+        let field = self.remote_id_input();
+        DashboardRect {
+            x: field.x + field.width - 42,
+            y: field.y,
+            width: 42,
+            height: field.height,
+        }
+    }
+    #[must_use]
     pub const fn local_id_copy(&self) -> DashboardRect {
         DashboardRect {
-            x: self.share.x + self.share.width - 88,
-            y: self.share.y + 91,
-            width: 66,
-            height: 38,
+            x: self.share.x + self.share.width - 66,
+            y: self.share.y + 90,
+            width: 46,
+            height: 40,
         }
     }
 
     #[must_use]
     pub const fn host_password_eye(&self) -> DashboardRect {
+        let input = self.host_password_input();
         DashboardRect {
-            x: self.share.x + self.share.width.saturating_sub(64),
-            y: self.share.y + 160,
-            width: 24,
-            height: 42,
+            x: input.x + input.width - 40,
+            y: input.y,
+            width: 28,
+            height: input.height,
         }
     }
 
     #[must_use]
     pub const fn host_password_refresh(&self) -> DashboardRect {
         DashboardRect {
-            x: self.share.x + self.share.width.saturating_sub(38),
-            y: self.share.y + 160,
-            width: 24,
-            height: 42,
+            x: self.share.x + self.share.width - 63,
+            y: self.share.y + 162,
+            width: 42,
+            height: 40,
         }
     }
 
     #[must_use]
     pub const fn remote_control_toggle(&self) -> DashboardRect {
         DashboardRect {
-            x: self.share.x + 20,
-            y: self.share.y + 215,
-            width: 180,
-            height: 35,
+            x: self.share.x + 28,
+            y: self.share.y + 224,
+            width: 48,
+            height: 25,
         }
     }
 
     #[must_use]
     pub const fn remote_password_input(&self) -> DashboardRect {
         DashboardRect {
-            x: self.connect.x + 19,
-            y: self.connect.y + 160,
-            width: self.connect.width.saturating_sub(38),
-            height: 42,
+            x: self.connect.x + 28,
+            y: self.connect.y + 162,
+            width: self.connect.width.saturating_sub(48),
+            height: 40,
         }
     }
 
     #[must_use]
     pub const fn remote_password_eye(&self) -> DashboardRect {
+        let input = self.remote_password_input();
         DashboardRect {
-            x: self.connect.x + self.connect.width.saturating_sub(44),
-            y: self.connect.y + 160,
-            width: 26,
-            height: 42,
+            x: input.x + input.width - 39,
+            y: input.y,
+            width: 28,
+            height: input.height,
         }
     }
 
     #[must_use]
     pub const fn remote_id_input(&self) -> DashboardRect {
         DashboardRect {
-            x: self.connect.x + 19,
-            y: self.connect.y + 91,
-            width: self.connect.width.saturating_sub(38),
-            height: 38,
+            x: self.connect.x + 28,
+            y: self.connect.y + 90,
+            width: self.connect.width.saturating_sub(48),
+            height: 40,
         }
     }
 
     #[must_use]
     pub const fn remote_connect_button(&self) -> DashboardRect {
         DashboardRect {
-            x: self.connect.x + 19,
-            y: self.connect.y + 207,
-            width: self.connect.width.saturating_sub(38),
+            x: self.connect.x + 28,
+            y: self.connect.y + 215,
+            width: self.connect.width.saturating_sub(48),
             height: 40,
         }
     }
@@ -567,22 +626,23 @@ impl PremiumDashboardLayout {
     #[must_use]
     pub const fn permission_button(&self, index: usize) -> DashboardRect {
         DashboardRect {
-            x: self.share.x + 19 + index.saturating_mul(136),
-            y: self.share.y + 211,
-            width: 123,
-            height: 37,
+            x: self.share.x + 28 + index.saturating_mul(300),
+            y: self.devices.y + self.devices.height - 64,
+            width: 280,
+            height: 40,
         }
     }
 
     #[must_use]
     pub fn session_button(&self, index: usize, count: usize) -> DashboardRect {
         let count = count.max(1);
-        let width = self.features.width / count;
+        let gap = 12;
+        let width = self.features.width.saturating_sub(56 + gap * (count - 1)) / count;
         DashboardRect {
-            x: self.features.x + width.saturating_mul(index) + 4,
-            y: self.features.y + 14,
-            width: width.saturating_sub(8),
-            height: self.features.height.saturating_sub(28),
+            x: self.features.x + 28 + index * (width + gap),
+            y: self.devices.y + self.devices.height - 64,
+            width,
+            height: 40,
         }
     }
 
@@ -594,19 +654,20 @@ impl PremiumDashboardLayout {
         let cell_width = (self.quick_actions.width - 32) / columns;
         DashboardRect {
             x: self.quick_actions.x + 16 + col * cell_width,
-            y: self.quick_actions.y + 48 + row * 82,
+            y: self.quick_actions.y + 63 + row * 112,
             width: cell_width.saturating_sub(8),
-            height: 72,
+            height: 86,
         }
     }
 
     #[must_use]
     pub const fn feature_tile_rect(&self, index: usize) -> DashboardRect {
-        let tile_width = self.features.width / 7;
+        let gap = 8;
+        let tile_width = self.features.width.saturating_sub(gap * 6) / 7;
         DashboardRect {
-            x: self.features.x + index * tile_width + 2,
+            x: self.features.x + index * (tile_width + gap),
             y: self.features.y,
-            width: tile_width.saturating_sub(4),
+            width: tile_width,
             height: self.features.height,
         }
     }
@@ -631,19 +692,19 @@ mod premium_v7_tests {
         let premium = PremiumDashboardLayout::for_window(1672, 941).expect("V7 desktop");
         assert_eq!(premium.header_height, 70);
         assert_eq!(premium.hero.y, 70);
-        assert_eq!(premium.navigation.width, 260);
-        assert_eq!(premium.hero.x, 258);
-        assert_eq!(premium.hero.height, 178);
-        assert_eq!(premium.share.x, 280);
-        assert_eq!(premium.license.x, 1284);
-        assert_eq!(premium.share.width, 494);
-        assert_eq!(premium.connect.x, 796);
-        assert_eq!(premium.connect.width, 462);
-        assert_eq!(premium.footer.x, 280);
-        assert_eq!(premium.footer.width, 1352);
-        // The decorative hero underlaps the 260px sidebar edge by 2px.
+        assert_eq!(premium.navigation.width, 263);
+        assert_eq!(premium.hero.x, 263);
+        assert_eq!(premium.hero.height, 179);
+        assert_eq!(premium.share.x, 284);
+        assert_eq!(premium.license.x, 1303);
+        assert_eq!(premium.share.width, 503);
+        assert_eq!(premium.connect.x, 808);
+        assert_eq!(premium.connect.width, 468);
+        assert_eq!(premium.footer.x, 285);
+        assert_eq!(premium.footer.width, 1372);
+        // The approved hero meets the 263px sidebar edge exactly.
         // Active card controls remain entirely outside the nav column.
-        assert_eq!(premium.hero.x + 2, premium.navigation.width);
+        assert_eq!(premium.hero.x, premium.navigation.width);
         assert_eq!(premium.share.y, premium.connect.y);
         assert!(premium.share.x + premium.share.width < premium.connect.x);
         assert!(premium.connect.x + premium.connect.width < premium.license.x);

@@ -139,11 +139,11 @@ fn premium_caption_action(
     if art_y >= 70 || art_width < 600 {
         return None;
     }
-    if (art_width.saturating_sub(80)..art_width.saturating_sub(20)).contains(&art_x) {
+    if crate::PremiumDashboardLayout::header_button(art_width, 5).contains(art_x, art_y) {
         Some(PremiumCaptionAction::Close)
-    } else if (art_width.saturating_sub(136)..art_width.saturating_sub(80)).contains(&art_x) {
+    } else if crate::PremiumDashboardLayout::header_button(art_width, 4).contains(art_x, art_y) {
         Some(PremiumCaptionAction::Maximize)
-    } else if (art_width.saturating_sub(192)..art_width.saturating_sub(136)).contains(&art_x) {
+    } else if crate::PremiumDashboardLayout::header_button(art_width, 3).contains(art_x, art_y) {
         Some(PremiumCaptionAction::Minimize)
     } else if art_x < art_width.saturating_sub(450) {
         Some(PremiumCaptionAction::Drag)
@@ -569,20 +569,31 @@ struct DesktopHost {
     outbound_proof: Option<OutboundProofJob>,
 }
 
-fn copy_to_clipboard(text: &str) {
+fn copy_to_clipboard(text: &str) -> bool {
     use std::io::Write;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    if let Ok(mut child) = std::process::Command::new("clip.exe")
+    let mut bytes = vec![0xff, 0xfe];
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let clip = std::env::var_os("SystemRoot")
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+        .join("System32")
+        .join("clip.exe");
+    let Ok(mut child) = std::process::Command::new(clip)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::piped())
         .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let _ = child.wait();
-    }
+    else {
+        return false;
+    };
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(&bytes).is_ok());
+    let completed = child.wait().is_ok_and(|status| status.success());
+    written && completed
 }
 
 impl DesktopHost {
@@ -1125,9 +1136,8 @@ impl DesktopHost {
             );
         } else {
             self.shell.set_allow_remote_control(false);
-            self.shell.set_error(
-                "Remote sharing disabled: encrypted proof alone does not authorize desktop control",
-            );
+            self.shell
+                .set_error("Desktop sharing is not available in this build.");
         }
     }
 
@@ -1145,9 +1155,8 @@ impl DesktopHost {
             self.shell.set_error("Please enter the session password");
         } else if !ATTENDED_PASSWORD_PROOF_TRANSPORT_READY && !secure_proof_diagnostic_enabled() {
             self.shell.disconnect();
-            self.shell.set_error(
-                "Remote desktop disabled: host consent, licensing and control transport not ready",
-            );
+            self.shell
+                .set_error("Desktop connections are not available in this build.");
         } else if !ATTENDED_PASSWORD_PROOF_TRANSPORT_READY {
             // Authentication QA only: validate a pinned Remote ID and probe
             // over Noise, with no session permission or control granted.
@@ -1212,6 +1221,20 @@ impl DesktopHost {
                 self.refresh_presentation();
                 true
             }
+        }
+    }
+
+    fn dispatch_clipboard_copy(&mut self, action: DesktopAction) {
+        let text = match action {
+            DesktopAction::CopyYourId => self.shell.local_device_id().to_owned(),
+            DesktopAction::CopyRemoteId => self.shell.remote_id_input().to_owned(),
+            _ => self.shell.host_password().to_owned(),
+        };
+        if !text.is_empty() && !copy_to_clipboard(&text) {
+            self.shell
+                .set_error("Clipboard copy failed. Try again; no success was confirmed.");
+        } else {
+            apply_action(&mut self.shell, action);
         }
     }
 
@@ -1290,13 +1313,13 @@ impl DesktopHost {
             }
         } else if action == DesktopAction::ToggleRemoteControl {
             self.apply_host_sharing_toggle();
-        } else if action == DesktopAction::CopyYourId {
-            copy_to_clipboard(self.shell.local_device_id());
-            apply_action(&mut self.shell, action);
-        } else if action == DesktopAction::CopySessionPassword {
-            let pwd = self.shell.host_password().to_owned();
-            copy_to_clipboard(&pwd);
-            apply_action(&mut self.shell, action);
+        } else if matches!(
+            action,
+            DesktopAction::CopyYourId
+                | DesktopAction::CopyRemoteId
+                | DesktopAction::CopySessionPassword
+        ) {
+            self.dispatch_clipboard_copy(action);
         } else if action == DesktopAction::ConnectRemoteId {
             self.dispatch_remote_connect();
         } else if matches!(
@@ -1305,10 +1328,9 @@ impl DesktopHost {
         ) {
             // Check that the action is still visible and enabled before any
             // network side effect. A stale directory revision is not consent.
-            let valid_action = controls_for_shell(&self.shell)
-                .iter()
-                .any(|control| control.enabled && control.action == action);
-            if valid_action && self.session_adapter.is_none() {
+            if self.session_adapter.is_none()
+                && crate::prepare_native_peer_selection(&mut self.shell, action)
+            {
                 self.try_connect_peer();
             }
         } else {
@@ -1937,15 +1959,15 @@ mod tests {
     #[test]
     fn owner_locked_v7_caption_has_real_os_actions_and_compact_fallback() {
         assert_eq!(
-            premium_caption_action(1672, 941, 1618, 29, true),
+            premium_caption_action(1672, 941, 1642, 29, true),
             Some(PremiumCaptionAction::Close)
         );
         assert_eq!(
-            premium_caption_action(1672, 941, 1570, 29, true),
+            premium_caption_action(1672, 941, 1590, 29, true),
             Some(PremiumCaptionAction::Maximize)
         );
         assert_eq!(
-            premium_caption_action(1672, 941, 1515, 29, true),
+            premium_caption_action(1672, 941, 1540, 29, true),
             Some(PremiumCaptionAction::Minimize)
         );
         assert_eq!(
@@ -1956,7 +1978,7 @@ mod tests {
         assert!(premium_caption_action(1672, 941, 1621, 78, true).is_none());
         assert!(premium_caption_action(1024, 768, 910, 20, false).is_none());
         let fitted = PremiumViewportFit::for_window(1440, 900).expect("fitted V7");
-        let title_x = fitted.x + 1618 * fitted.width / 1672;
+        let title_x = fitted.x + 1642 * fitted.width / 1672;
         let title_y = fitted.y + 29 * fitted.height / 941;
         assert_eq!(
             premium_caption_action(1440, 900, title_x, title_y, true),

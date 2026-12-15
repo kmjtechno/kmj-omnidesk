@@ -3,8 +3,10 @@ use font8x8::{BASIC_FONTS, UnicodeFonts};
 use std::sync::OnceLock;
 
 use crate::{
-    LockedDashboardLayout, PresentationModel, ShellLayout, brand::official_kmj_mark,
+    LockedDashboardLayout, PresentationModel, ShellLayout,
+    brand::official_kmj_mark,
     control_rects_for,
+    premium_icons::{self, Icon as PremiumIcon},
 };
 
 #[must_use]
@@ -128,16 +130,51 @@ fn approved_v7_sidebar_wave_art() -> Option<&'static (usize, usize, Vec<u8>)> {
         let (width, height) = crop.dimensions();
         let (w, h) = (usize::try_from(width).ok()?, usize::try_from(height).ok()?);
         let mut rgba = crop.into_raw();
-        feather_decorative_edges(&mut rgba, w, h, 0, 12, 22, 0);
+        // This crop ends above the reference version label; native version
+        // text is painted separately. One feathered layer avoids a rail seam.
+        feather_decorative_edges(&mut rgba, w, h, 0, 12, 64, 0);
         Some((w, h, rgba))
     })
     .as_ref()
 }
 
+fn native_ui_font_for_scale(scale: usize) -> Option<&'static FontArc> {
+    static BOLD: OnceLock<Option<FontArc>> = OnceLock::new();
+    if !matches!(scale, 2 | 3 | 5 | 6) {
+        return native_ui_font();
+    }
+    BOLD.get_or_init(|| {
+        #[cfg(windows)]
+        let paths = [
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ];
+        #[cfg(target_os = "macos")]
+        let paths = [
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/Library/Fonts/Arial Bold.ttf",
+        ];
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        let paths = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        ];
+        paths.iter().find_map(|p| {
+            std::fs::read(p)
+                .ok()
+                .and_then(|bytes| FontArc::try_from_vec(bytes).ok())
+        })
+    })
+    .as_ref()
+    .or_else(native_ui_font)
+}
+
 const fn native_text_size(scale: usize) -> f32 {
     match scale {
-        0 | 1 => 17.0,
-        2 => 24.0,
+        0 | 1 => 19.0,
+        2 | 4 => 24.0,
+        5 => 21.0,
+        6 => 30.0,
         _ => 38.0,
     }
 }
@@ -304,19 +341,38 @@ impl Canvas<'_> {
         let bg = (bottom_color >> 8) & 0xff;
         let bb = bottom_color & 0xff;
 
-        for row in 0..h {
+        let radius = 12.min(w / 2).min(h / 2);
+        let inner_radius = radius.saturating_sub(1);
+        for row in 0..h.min(self.height.saturating_sub(y)) {
             let py = y + row;
-            if py >= self.height {
-                break;
-            }
             let frac = row as f32 / h.max(1) as f32;
             let cr = (tr as f32 * (1.0 - frac) + br as f32 * frac) as u32;
             let cg = (tg as f32 * (1.0 - frac) + bg as f32 * frac) as u32;
             let cb = (tb as f32 * (1.0 - frac) + bb as f32 * frac) as u32;
-            let c = (cr << 16) | (cg << 8) | cb;
-            self.h_line(x, py, w, c);
+            let color = (cr << 16) | (cg << 8) | cb;
+            for col in 0..w.min(self.width.saturating_sub(x)) {
+                let dx = radius
+                    .saturating_sub(1)
+                    .saturating_sub(col)
+                    .max(col.saturating_sub(w.saturating_sub(radius)));
+                let dy = radius
+                    .saturating_sub(1)
+                    .saturating_sub(row)
+                    .max(row.saturating_sub(h.saturating_sub(radius)));
+                let distance = dx * dx + dy * dy;
+                let corner =
+                    (col < radius || col >= w - radius) && (row < radius || row >= h - radius);
+                if corner && distance > radius * radius {
+                    continue;
+                }
+                let outline = col == 0
+                    || row == 0
+                    || col + 1 == w
+                    || row + 1 == h
+                    || (corner && distance >= inner_radius * inner_radius);
+                self.pixels[py * self.width + x + col] = if outline { border } else { color };
+            }
         }
-        self.stroke_rect(x, y, w, h, 1, border);
     }
 
     #[allow(
@@ -382,7 +438,7 @@ impl Canvas<'_> {
     // records the conservative rounded pixel extent for clipping.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn text_width(text: &str, scale: usize) -> usize {
-        if let Some(font) = native_ui_font() {
+        if let Some(font) = native_ui_font_for_scale(scale) {
             let scaled = font.as_scaled(PxScale::from(native_text_size(scale)));
             let sum: f32 = text
                 .chars()
@@ -429,6 +485,27 @@ impl Canvas<'_> {
         self.text(x.saturating_add(used_width), y, ellipsis, scale, color);
     }
 
+    fn text_centered(
+        &mut self,
+        x: usize,
+        y: usize,
+        width: usize,
+        text: &str,
+        scale: usize,
+        color: u32,
+    ) {
+        let measured = Self::text_width(text, scale);
+        let inset = width.saturating_sub(measured) / 2;
+        self.text_clipped(
+            x + inset,
+            y,
+            text,
+            scale,
+            width.saturating_sub(inset),
+            color,
+        );
+    }
+
     fn text_right(&mut self, right_edge: usize, y: usize, text: &str, scale: usize, color: u32) {
         let width = Self::text_width(text, scale);
         self.text(right_edge.saturating_sub(width), y, text, scale, color);
@@ -468,7 +545,7 @@ impl Canvas<'_> {
         clippy::cast_possible_wrap
     )]
     fn text(&mut self, x: usize, y: usize, text: &str, scale: usize, color: u32) {
-        if let Some(font) = native_ui_font() {
+        if let Some(font) = native_ui_font_for_scale(scale) {
             let px = PxScale::from(native_text_size(scale));
             let scaled = font.as_scaled(px);
             let mut cursor_x = x as f32;
@@ -1960,6 +2037,43 @@ fn draw_premium_sidebar_wave(canvas: &mut Canvas<'_>, nav: crate::layout::Dashbo
     }
 }
 
+fn draw_reference_icon(
+    canvas: &mut Canvas<'_>,
+    icon: PremiumIcon,
+    destination: (usize, usize, usize, usize),
+    color: u32,
+) {
+    let (_, _, width, height) = destination;
+    let Ok(w) = u32::try_from(width) else {
+        return;
+    };
+    let Ok(h) = u32::try_from(height) else {
+        return;
+    };
+    if w == 0 || h == 0 || w > 128 || h > 128 {
+        return;
+    }
+    let image = premium_icons::raster(icon, w, h, color);
+    canvas.image_rgba(destination, (width, height), image.as_raw());
+}
+
+fn draw_enlarged_icon(
+    canvas: &mut Canvas<'_>,
+    x: usize,
+    y: usize,
+    color: u32,
+    icon: PremiumIcon,
+    size: usize,
+    _fallback: impl FnOnce(&mut Canvas<'_>, usize, usize, u32),
+) {
+    draw_reference_icon(
+        canvas,
+        icon,
+        (x + 23 - size / 2, y + 22 - size / 2, size, size),
+        color,
+    );
+}
+
 fn draw_home_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
     canvas.fill_rect(x + 5, y + 1, 4, 2, color);
     canvas.fill_rect(x + 3, y + 3, 8, 2, color);
@@ -2029,12 +2143,6 @@ fn draw_id_card_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
     canvas.h_line(x + 8, y + 7, 4, color);
 }
 
-fn draw_lock_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.stroke_rect(x + 2, y, 8, 6, 1, color);
-    canvas.fill_rect(x, y + 5, 12, 8, color);
-    canvas.fill_rect(x + 5, y + 7, 2, 3, 0x0009_0d16);
-}
-
 fn draw_key_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
     canvas.stroke_rect(x, y + 1, 6, 6, 1, color);
     canvas.h_line(x + 5, y + 4, 7, color);
@@ -2053,35 +2161,6 @@ fn draw_gear_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
     canvas.dot(x + 6, y + 6, 2, 0x0d_11_19);
     canvas.fill_rect(x + 5, y, 2, 12, color);
     canvas.fill_rect(x, y + 5, 12, 2, color);
-}
-
-fn draw_link_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.stroke_rect(x, y + 2, 6, 6, 1, color);
-    canvas.stroke_rect(x + 5, y + 4, 6, 6, 1, color);
-    canvas.h_line(x + 4, y + 5, 3, color);
-}
-
-fn draw_copy_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.stroke_rect(x + 3, y, 8, 9, 1, color);
-    canvas.stroke_rect(x, y + 3, 8, 9, 1, color);
-}
-
-fn draw_eye_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.h_line(x + 2, y + 2, 8, color);
-    canvas.h_line(x + 2, y + 8, 8, color);
-    canvas.v_line(x + 1, y + 3, 5, color);
-    canvas.v_line(x + 10, y + 3, 5, color);
-    canvas.dot(x + 6, y + 5, 2, color);
-}
-
-fn draw_paste_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.stroke_rect(x + 1, y + 2, 10, 11, 1, color);
-    canvas.fill_rect(x + 3, y, 6, 3, color);
-}
-
-fn draw_refresh_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.stroke_rect(x + 1, y + 1, 10, 10, 1, color);
-    canvas.fill_rect(x + 8, y, 4, 3, color);
 }
 
 fn draw_bell_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
@@ -2133,34 +2212,6 @@ fn draw_record_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
 fn draw_infinity_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
     canvas.stroke_rect(x, y + 3, 6, 6, 1, color);
     canvas.stroke_rect(x + 6, y + 3, 6, 6, 1, color);
-}
-
-fn draw_award_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.dot(x + 6, y + 5, 5, color);
-    canvas.dot(x + 6, y + 5, 3, 0x14_17_24);
-    canvas.fill_rect(x + 3, y + 10, 2, 4, color);
-    canvas.fill_rect(x + 7, y + 10, 2, 4, color);
-}
-
-fn draw_heartbeat_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.h_line(x, y + 5, 3, color);
-    canvas.v_line(x + 3, y + 2, 6, color);
-    canvas.v_line(x + 6, y, 10, color);
-    canvas.v_line(x + 8, y + 4, 4, color);
-    canvas.h_line(x + 8, y + 5, 4, color);
-}
-
-fn draw_clock_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.dot(x + 7, y + 7, 6, color);
-    canvas.dot(x + 7, y + 7, 4, 0x0c_10_1a);
-    canvas.v_line(x + 7, y + 4, 4, color);
-    canvas.h_line(x + 7, y + 7, 3, color);
-}
-
-fn draw_lightning_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
-    canvas.fill_rect(x + 4, y, 4, 4, color);
-    canvas.fill_rect(x + 2, y + 4, 6, 2, color);
-    canvas.fill_rect(x, y + 6, 5, 6, color);
 }
 
 fn draw_power_icon(canvas: &mut Canvas<'_>, x: usize, y: usize, color: u32) {
@@ -2230,53 +2281,16 @@ fn approved_v7_static_chrome() -> Option<&'static crate::brand::BrandImage> {
 }
 
 fn approved_v7_skin_allow(x: usize, y: usize) -> bool {
-    let in_rect =
-        |x1: usize, y1: usize, x2: usize, y2: usize| x >= x1 && x < x2 && y >= y1 && y < y2;
-    // Opaque, *fully safe* regions; never contain runtime sample identities.
-    if y < 70 || (x < 260 && (70..870).contains(&y)) {
-        return true;
-    }
-    if in_rect(258, 70, 1268, 249) || in_rect(280, 532, 1269, 635) {
-        return true;
-    }
-    // Full quick-action artwork is safe: no online state, sample peer or
-    // credential is present anywhere on this panel.
-    if in_rect(1284, 532, 1632, 843) {
-        return true;
-    }
-    // Keep red beveled card outlines without copying the source's example
-    // input contents. Only a 3px safe frame survives from each card.
-    for (x1, x2) in [(280, 776), (795, 1260)] {
-        if in_rect(x1, 249, x2, 516) && (x < x1 + 3 || x >= x2 - 3 || !(252..513).contains(&y)) {
-            return true;
-        }
-    }
-    for (x1, x2) in [(280, 780), (797, 1269)] {
-        if in_rect(x1, 648, x2, 844) && (x < x1 + 3 || x >= x2 - 3 || !(651..841).contains(&y)) {
-            return true;
-        }
-    }
-    // Never import the right-edge green strips of the source's fake
-    // Active/All Healthy status badges, even through a border falloff.
-    for (y1, y2) in [(101, 305), (321, 515)] {
-        if in_rect(1284, y1, 1632, y2) && (x < 1288 || y < y1 + 3 || y >= y2 - 4) {
-            return true;
-        }
-    }
-    // Source footer fake relay/latency/All Operational are always masked.
-    in_rect(280, 860, 1633, 920) && (x < 284 || !(864..916).contains(&y))
+    // Only immutable brand and decorative art may cover native UI.
+    y < 70 || ((263..1290).contains(&x) && (70..249).contains(&y))
 }
 
 // Copy *only bright glyph/illustration pixels* from the reference in static
 // section-title zones, not the differently-colored card background. This
 // prevents sharp rectangular bands while preserving pixel-exact owner font
 // artwork. Lower title regions stop before fake (12) device count/View All.
-fn draw_approved_v7_static_chrome(canvas: &mut Canvas<'_>, presentation: &PresentationModel) {
-    use omnidesk_core::product_shell::{NavTab, PrimaryView};
-    if (canvas.width, canvas.height) != (1672, 941)
-        || presentation.primary_view != PrimaryView::Devices
-        || presentation.nav_tab != NavTab::Devices
-    {
+fn draw_approved_v7_static_chrome(canvas: &mut Canvas<'_>, _presentation: &PresentationModel) {
+    if (canvas.width, canvas.height) != (1672, 941) {
         return;
     }
     let Some(art) = approved_v7_static_chrome() else {
@@ -2308,6 +2322,472 @@ fn draw_approved_v7_static_chrome(canvas: &mut Canvas<'_>, presentation: &Presen
                 );
             }
         }
+    }
+}
+
+fn premium_input(
+    canvas: &mut Canvas<'_>,
+    rect: crate::layout::DashboardRect,
+    focused: bool,
+    p: Palette,
+) {
+    canvas.rounded_panel(
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        7,
+        0x19_1c_29,
+        if focused { p.accent } else { 0x3a_40_53 },
+    );
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_premium_workflows(
+    canvas: &mut Canvas<'_>,
+    presentation: &PresentationModel,
+    layout: &crate::PremiumDashboardLayout,
+    p: Palette,
+) {
+    let share = layout.share;
+    let connect = layout.connect;
+    for (rect, icon, title, description) in [
+        (
+            share,
+            PremiumIcon::Share,
+            "This Device (Share Access)",
+            "Allow others to securely connect to this device.",
+        ),
+        (
+            connect,
+            PremiumIcon::Link,
+            "Connect to Remote Device",
+            "Access and control a remote device securely.",
+        ),
+    ] {
+        premium_panel(canvas, rect, p, true);
+        draw_reference_icon(canvas, icon, (rect.x + 18, rect.y + 12, 42, 42), p.accent);
+        canvas.text_clipped(
+            rect.x + 74,
+            rect.y + 8,
+            title,
+            2,
+            rect.width.saturating_sub(94),
+            p.foreground,
+        );
+        canvas.text_clipped(
+            rect.x + 74,
+            rect.y + 36,
+            description,
+            1,
+            rect.width.saturating_sub(94),
+            0xb9_be_cb,
+        );
+    }
+    let local = layout.local_id_input();
+    canvas.text(share.x + 28, share.y + 67, "Your Device ID", 1, 0xd0_d6_e3);
+    premium_input(canvas, local, false, p);
+    let id = if presentation.local_device_id.is_empty() {
+        "Not initialized"
+    } else {
+        &presentation.local_device_id
+    };
+    canvas.text_clipped(
+        local.x + 16,
+        local.y + 2,
+        id,
+        6,
+        local.width.saturating_sub(74),
+        p.foreground,
+    );
+    let copy = layout.local_id_copy();
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Copy,
+        (copy.x + 10, copy.y + 8, 24, 24),
+        p.foreground,
+    );
+
+    canvas.text(
+        share.x + 28,
+        share.y + 137,
+        "Session Password",
+        1,
+        0xd0_d6_e3,
+    );
+    let password = layout.host_password_input();
+    premium_input(canvas, password, false, p);
+    if presentation.host_session_password.is_empty()
+        || presentation.host_session_password == "--------"
+    {
+        canvas.text(
+            password.x + 16,
+            password.y + 10,
+            "Not initialized",
+            1,
+            p.muted,
+        );
+    } else if presentation.host_password_visible {
+        canvas.text_clipped(
+            password.x + 16,
+            password.y + 10,
+            &presentation.host_session_password,
+            1,
+            password.width.saturating_sub(64),
+            p.foreground,
+        );
+    } else {
+        for index in 0..8 {
+            canvas.dot(
+                password.x + 20 + index * 14,
+                password.y + 20,
+                3,
+                p.foreground,
+            );
+        }
+    }
+    let eye = layout.host_password_eye();
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Eye,
+        (eye.x + 3, eye.y + 9, 22, 22),
+        p.foreground,
+    );
+    let refresh = layout.host_password_refresh();
+    premium_input(canvas, refresh, false, p);
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Refresh,
+        (refresh.x + 10, refresh.y + 9, 22, 22),
+        p.foreground,
+    );
+    let switch = layout.remote_control_toggle();
+    canvas.rounded_panel(
+        switch.x,
+        switch.y,
+        switch.width,
+        switch.height,
+        12,
+        if presentation.allow_remote_control {
+            p.accent
+        } else {
+            0x32_37_47
+        },
+        0x54_58_67,
+    );
+    let dot_x = if presentation.allow_remote_control {
+        switch.x + switch.width - 12
+    } else {
+        switch.x + 12
+    };
+    canvas.dot(dot_x, switch.y + 12, 10, p.foreground);
+    canvas.text(
+        share.x + 89,
+        share.y + 217,
+        "Allow remote control",
+        5,
+        p.foreground,
+    );
+    canvas.text_clipped(
+        share.x + 89,
+        share.y + 238,
+        if presentation.allow_remote_control {
+            "Incoming control enabled; approval required."
+        } else {
+            "Incoming control is disabled."
+        },
+        1,
+        share.width.saturating_sub(109),
+        0xb9_be_cb,
+    );
+
+    let remote = layout.remote_id_input();
+    canvas.text(
+        connect.x + 28,
+        connect.y + 67,
+        "Remote Device ID",
+        1,
+        0xd0_d6_e3,
+    );
+    premium_input(canvas, remote, presentation.remote_id_focused, p);
+    let remote_id = if presentation.remote_id_input.is_empty() {
+        "Enter device ID"
+    } else {
+        &presentation.remote_id_input
+    };
+    canvas.text_clipped(
+        remote.x + 14,
+        remote.y + 10,
+        remote_id,
+        1,
+        remote.width.saturating_sub(70),
+        if presentation.remote_id_input.is_empty() {
+            p.muted
+        } else {
+            p.foreground
+        },
+    );
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Copy,
+        (remote.x + remote.width - 33, remote.y + 8, 24, 24),
+        p.foreground,
+    );
+    canvas.text(connect.x + 28, connect.y + 137, "Password", 1, 0xd0_d6_e3);
+    let password = layout.remote_password_input();
+    premium_input(canvas, password, presentation.remote_password_focused, p);
+    if presentation.remote_password_input.is_empty() {
+        canvas.text(
+            password.x + 14,
+            password.y + 10,
+            "Enter session password",
+            1,
+            p.muted,
+        );
+    } else if presentation.remote_password_visible {
+        canvas.text_clipped(
+            password.x + 14,
+            password.y + 10,
+            &presentation.remote_password_input,
+            1,
+            password.width.saturating_sub(62),
+            p.foreground,
+        );
+    } else {
+        let max_dots = password.width.saturating_sub(66) / 14;
+        for index in 0..presentation.remote_password_input.len().min(max_dots) {
+            canvas.dot(
+                password.x + 18 + index * 14,
+                password.y + 20,
+                3,
+                p.foreground,
+            );
+        }
+    }
+    let eye = layout.remote_password_eye();
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Eye,
+        (eye.x + 3, eye.y + 9, 22, 22),
+        p.foreground,
+    );
+    let button = layout.remote_connect_button();
+    canvas.rounded_gradient_panel(
+        button.x,
+        button.y,
+        button.width,
+        button.height,
+        0x23_29_37,
+        0x14_18_24,
+        0x37_42_52,
+    );
+    canvas.text_centered(
+        button.x,
+        button.y + 7,
+        button.width,
+        "Secure Connect Pending",
+        2,
+        0xa0_ae_c0,
+    );
+}
+
+fn draw_premium_authorization_view(
+    canvas: &mut Canvas<'_>,
+    presentation: &PresentationModel,
+    layout: &crate::PremiumDashboardLayout,
+    p: Palette,
+) {
+    use omnidesk_core::product_shell::PrimaryView;
+    let area = crate::layout::DashboardRect {
+        x: layout.share.x,
+        y: layout.share.y,
+        width: layout.features.width,
+        height: layout.devices.y + layout.devices.height - layout.share.y,
+    };
+    canvas.fill_rect(area.x, area.y, area.width, area.height, p.background);
+    premium_panel(canvas, area, p, false);
+    let prompt = presentation.primary_view == PrimaryView::PermissionPrompt;
+    canvas.text(
+        area.x + 28,
+        area.y + 22,
+        if prompt {
+            "Incoming session approval"
+        } else {
+            "Session controls"
+        },
+        2,
+        p.foreground,
+    );
+    canvas.text_clipped(
+        area.x + 28,
+        area.y + 62,
+        if prompt {
+            "Verify the requesting device before approving. Deny keeps remote control closed."
+        } else {
+            "Remote video is not available in this build. No desktop frame is shown as verified."
+        },
+        1,
+        area.width - 56,
+        p.muted,
+    );
+    for (index, detail) in presentation.details.iter().take(7).enumerate() {
+        canvas.text_clipped(
+            area.x + 28,
+            area.y + 106 + index * 32,
+            detail,
+            1,
+            area.width - 56,
+            p.foreground,
+        );
+    }
+    let rectangles = crate::control_rects_for(presentation, canvas.width, canvas.height);
+    for (control, rect) in presentation.controls.iter().zip(rectangles) {
+        let danger = matches!(
+            control.action,
+            crate::DesktopAction::DenyPermission | crate::DesktopAction::Disconnect
+        );
+        canvas.rounded_panel(
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            8,
+            if danger { 0x68_17_29 } else { 0x23_29_37 },
+            if danger { p.danger } else { p.border },
+        );
+        canvas.text_centered(
+            rect.x + 8,
+            rect.y + 9,
+            rect.width.saturating_sub(16),
+            &control.label,
+            1,
+            if control.enabled {
+                p.foreground
+            } else {
+                p.muted
+            },
+        );
+    }
+}
+
+// Read-only view composition and status feedback share one ordered paint pass.
+#[allow(clippy::too_many_lines)]
+fn draw_premium_view_feedback(
+    canvas: &mut Canvas<'_>,
+    presentation: &PresentationModel,
+    layout: &crate::PremiumDashboardLayout,
+    p: Palette,
+) {
+    use omnidesk_core::product_shell::{NavTab, PrimaryView};
+    if presentation.primary_view != PrimaryView::Devices {
+        draw_premium_authorization_view(canvas, presentation, layout, p);
+        return;
+    }
+    let secondary = presentation.nav_tab != NavTab::Devices;
+    if secondary || presentation.help_open {
+        let area = crate::layout::DashboardRect {
+            x: layout.share.x,
+            y: layout.share.y,
+            width: layout.features.width,
+            height: layout.devices.y + layout.devices.height - layout.share.y,
+        };
+        canvas.fill_rect(area.x, area.y, area.width, area.height, p.background);
+        premium_panel(canvas, area, p, false);
+        let (title, lines): (&str, Vec<&str>) = if presentation.help_open {
+            (
+                "Help & information",
+                vec![
+                    "Share access: copy this Device ID and use the temporary session password.",
+                    "Incoming control requires explicit consent and a verified peer.",
+                    "Remote connections, relay and commercial release still require independent verification.",
+                    "Use the close button or Help icon to return.",
+                ],
+            )
+        } else {
+            match presentation.nav_tab {
+                NavTab::Settings => (
+                    "Preferences",
+                    vec![
+                        "Theme: owner-locked V7 dark / KMJ red.",
+                        "Native Windows fonts and canonical DPI scaling are active.",
+                        "No system or security settings were changed.",
+                    ],
+                ),
+                NavTab::FileTransfer => (
+                    "File transfer",
+                    vec![
+                        "No authenticated transfer session is active.",
+                        "File selection and transfer require an authorized peer session.",
+                        "Return to Dashboard to start a verified connection.",
+                    ],
+                ),
+                NavTab::Security => (
+                    "Security & access",
+                    vec![
+                        "No authenticated remote session is active.",
+                        "Peer identity, licensing and local consent remain required.",
+                        "Unattended access is not enabled by this screen.",
+                    ],
+                ),
+                NavTab::Connections => (
+                    "Sessions",
+                    vec![
+                        "No verified session history is available.",
+                        "No sample devices, connection times or performance metrics are shown.",
+                    ],
+                ),
+                _ => (
+                    "Unavailable",
+                    vec!["This feature is not connected to a verified backend."],
+                ),
+            }
+        };
+        canvas.text(area.x + 28, area.y + 22, title, 2, p.foreground);
+        let mut y = area.y + 70;
+        if presentation.help_open {
+            if let Some(notice) = &presentation.notice {
+                canvas.text_clipped(area.x + 28, y, notice, 1, area.width - 80, p.foreground);
+                y += 42;
+            }
+        }
+        for line in lines {
+            canvas.text_clipped(area.x + 28, y, line, 1, area.width - 80, p.muted);
+            y += 32;
+        }
+        if presentation.help_open {
+            for detail in presentation
+                .details
+                .iter()
+                .filter(|line| !line.starts_with("Notice:"))
+                .take(4)
+            {
+                canvas.text_clipped(area.x + 28, y, detail, 1, area.width - 80, p.muted);
+                y += 30;
+            }
+            let close = layout.information_close();
+            canvas.rounded_panel(
+                close.x,
+                close.y,
+                close.width,
+                close.height,
+                6,
+                0x23_29_37,
+                p.border,
+            );
+            canvas.text_centered(close.x, close.y + 3, close.width, "X", 1, p.foreground);
+        }
+    } else if let Some(notice) = &presentation.notice {
+        let x = layout.hero.x + 24;
+        let y = layout.hero.y + layout.hero.height - 38;
+        canvas.rounded_panel(x, y, layout.hero.width - 48, 30, 6, 0x17_1b_29, p.border);
+        canvas.text_clipped(
+            x + 12,
+            y + 5,
+            notice,
+            1,
+            layout.hero.width - 72,
+            p.foreground,
+        );
     }
 }
 
@@ -2381,9 +2861,9 @@ fn draw_premium_dashboard(
         canvas.image_rgba(
             (
                 nav.x,
-                nav.y + nav.height.saturating_sub(185),
+                nav.y + 630,
                 nav.width,
-                185,
+                nav.height.saturating_sub(630),
             ),
             (*source_width, *source_height),
             rgba,
@@ -2427,30 +2907,55 @@ fn draw_premium_dashboard(
             );
         }
 
-        let icon_color = if selected { p.foreground } else { p.muted };
-        let icon_x = rect.x + 18;
-        let icon_y = rect.y + 11;
-        match i {
-            0 => draw_home_icon(canvas, icon_x, icon_y, icon_color),
-            1 => draw_monitor_icon(canvas, icon_x, icon_y, 13, 9, icon_color),
-            2 => draw_devices_icon(canvas, icon_x, icon_y, icon_color),
-            3 => draw_layers_icon(canvas, icon_x, icon_y, icon_color),
-            4 => draw_folder_icon(canvas, icon_x, icon_y, icon_color),
-            5 => draw_dual_monitors_icon(canvas, icon_x, icon_y, icon_color),
-            6 => draw_users_icon(canvas, icon_x, icon_y, icon_color),
-            7 => draw_shield_icon(canvas, icon_x, icon_y, icon_color),
-            8 => draw_id_card_icon(canvas, icon_x, icon_y, icon_color),
-            9 => draw_key_icon(canvas, icon_x, icon_y, icon_color),
-            10 => draw_chart_icon(canvas, icon_x, icon_y, icon_color),
-            _ => draw_gear_icon(canvas, icon_x, icon_y, icon_color),
-        }
-
-        locked_label(
+        let icon_color = if selected || available {
+            p.foreground
+        } else {
+            p.muted
+        };
+        let icon_x = rect.x + 24;
+        let icon_y = rect.y + 1;
+        draw_enlarged_icon(
             canvas,
-            rect.x + 46,
-            rect.y + 12,
-            rect.width.saturating_sub(80),
+            icon_x,
+            icon_y,
+            icon_color,
+            match i {
+                0 => PremiumIcon::Home,
+                1 => PremiumIcon::Monitor,
+                2 => PremiumIcon::Devices,
+                3 => PremiumIcon::Sessions,
+                4 => PremiumIcon::Folder,
+                5 => PremiumIcon::MultiMonitor,
+                6 => PremiumIcon::Collaboration,
+                7 => PremiumIcon::Shield,
+                8 => PremiumIcon::Users,
+                9 => PremiumIcon::Key,
+                10 => PremiumIcon::Chart,
+                _ => PremiumIcon::Gear,
+            },
+            30,
+            |glyph, gx, gy, color| match i {
+                0 => draw_home_icon(glyph, gx, gy, color),
+                1 => draw_monitor_icon(glyph, gx, gy, 13, 9, color),
+                2 => draw_devices_icon(glyph, gx, gy, color),
+                3 => draw_layers_icon(glyph, gx, gy, color),
+                4 => draw_folder_icon(glyph, gx, gy, color),
+                5 => draw_dual_monitors_icon(glyph, gx, gy, color),
+                6 => draw_users_icon(glyph, gx, gy, color),
+                7 => draw_shield_icon(glyph, gx, gy, color),
+                8 => draw_id_card_icon(glyph, gx, gy, color),
+                9 => draw_key_icon(glyph, gx, gy, color),
+                10 => draw_chart_icon(glyph, gx, gy, color),
+                _ => draw_gear_icon(glyph, gx, gy, color),
+            },
+        );
+
+        canvas.text_clipped(
+            rect.x + 84,
+            rect.y + 7,
             label,
+            if selected { 2 } else { 4 },
+            rect.width.saturating_sub(90),
             if selected {
                 p.foreground
             } else if available {
@@ -2459,25 +2964,8 @@ fn draw_premium_dashboard(
                 0x85_8d_9e
             },
         );
-
-        if i == 6 {
-            // "New" badge on Collaboration
-            canvas.rounded_panel(
-                rect.x + rect.width.saturating_sub(44),
-                rect.y + 11,
-                28,
-                16,
-                4,
-                0xed_12_36,
-                0xf0_40_55,
-            );
-            canvas.text(
-                rect.x + rect.width.saturating_sub(39),
-                rect.y + 13,
-                "New",
-                1,
-                p.foreground,
-            );
+        if !available {
+            canvas.text(rect.x + 84, rect.y + 28, "Unavailable", 1, p.muted);
         }
     }
     locked_label(
@@ -2485,7 +2973,7 @@ fn draw_premium_dashboard(
         nav.x + 20,
         nav.y + nav.height.saturating_sub(25),
         nav.width.saturating_sub(40),
-        "v1.0.0 (Enterprise)",
+        concat!("v", env!("CARGO_PKG_VERSION"), " - pre-alpha"),
         0x78_82_94,
     );
 
@@ -2527,325 +3015,20 @@ fn draw_premium_dashboard(
         0xc5_cb_d8,
     );
 
-    // 4. Two Primary Cards: "This Device" and "Connect to Remote Device"
-    let share = layout.share;
-    let connect = layout.connect;
-    for rect in [share, connect] {
-        premium_panel(canvas, rect, p, true);
-    }
-
-    // Card 1: This Device (Share Access)
-    canvas.rounded_panel(
-        share.x + 20,
-        share.y + 20,
-        36,
-        36,
-        8,
-        0x42_14_22,
-        0x8a_1e_35,
-    );
-    draw_monitor_icon(canvas, share.x + 29, share.y + 30, 18, 12, 0xff_30_55);
-    canvas.text(
-        share.x + 66,
-        share.y + 20,
-        "This Device (Share Access)",
-        1,
-        p.foreground,
-    );
-    canvas.text_clipped(
-        share.x + 66,
-        share.y + 38,
-        "Allow others to securely connect to this device.",
-        1,
-        share.width.saturating_sub(76),
-        0x90_9a_ac,
-    );
-
-    canvas.text(share.x + 20, share.y + 70, "Your Device ID", 1, 0xd0_d6_e3);
-    let id_box_w = share.width.saturating_sub(40);
-    canvas.rounded_panel(
-        share.x + 20,
-        share.y + 88,
-        id_box_w,
-        42,
-        8,
-        0x0b_12_19,
-        0x28_38_4a,
-    );
-    let local_id_formatted = if presentation.local_device_id.is_empty() {
-        "Not initialized"
-    } else {
-        &presentation.local_device_id
-    };
-    canvas.text(
-        share.x + 34,
-        share.y + 100,
-        local_id_formatted,
-        2,
-        p.foreground,
-    );
-    let copy = layout.local_id_copy();
-    canvas.rounded_panel(copy.x, share.y + 94, 34, 30, 6, 0x16_20_2d, 0x3d_4e_63);
-    draw_copy_icon(canvas, copy.x + 10, share.y + 101, 0xcb_d2_df);
-
-    canvas.text(
-        share.x + 20,
-        share.y + 144,
-        "Session Password",
-        1,
-        0xd0_d6_e3,
-    );
-    canvas.rounded_panel(
-        share.x + 20,
-        share.y + 160,
-        id_box_w,
-        42,
-        8,
-        0x0b_12_19,
-        0x28_38_4a,
-    );
-    if presentation.host_password_visible {
-        canvas.text_clipped(
-            share.x + 34,
-            share.y + 174,
-            &presentation.host_session_password,
-            1,
-            id_box_w.saturating_sub(70),
-            p.foreground,
-        );
-    } else {
-        for dot_idx in 0..8 {
-            canvas.dot(share.x + 38 + dot_idx * 14, share.y + 181, 3, 0xd0_d6_e3);
-        }
-    }
-    draw_eye_icon(canvas, share.x + id_box_w - 38, share.y + 175, 0xcb_d2_df);
-    draw_refresh_icon(canvas, share.x + id_box_w - 14, share.y + 174, 0xcb_d2_df);
-
-    // Toggle switch: Allow remote control
-    let switch_active = presentation.allow_remote_control;
-    canvas.rounded_panel(
-        share.x + 20,
-        share.y + 218,
-        38,
-        20,
-        10,
-        if switch_active {
-            0xed_18_3b
-        } else {
-            0x32_37_47
-        },
-        if switch_active {
-            0xf5_33_55
-        } else {
-            0x54_58_67
-        },
-    );
-    let dot_x = if switch_active {
-        share.x + 48
-    } else {
-        share.x + 30
-    };
-    canvas.dot(dot_x, share.y + 228, 7, p.foreground);
-    canvas.text(
-        share.x + 68,
-        share.y + 216,
-        "Allow remote control",
-        1,
-        p.foreground,
-    );
-    canvas.text_clipped(
-        share.x + 68,
-        share.y + 234,
-        if switch_active {
-            "Others can control this device with the ID and password."
-        } else {
-            "Remote control disabled. Turn on to allow incoming connections."
-        },
-        1,
-        share.width.saturating_sub(78),
-        0x90_9a_ac,
-    );
-
-    // Card 2: Connect to Remote Device
-    canvas.rounded_panel(
-        connect.x + 20,
-        connect.y + 20,
-        36,
-        36,
-        8,
-        0x42_14_22,
-        0x8a_1e_35,
-    );
-    draw_link_icon(canvas, connect.x + 30, connect.y + 31, 0xff_30_55);
-    canvas.text(
-        connect.x + 66,
-        connect.y + 20,
-        "Connect to Remote Device",
-        1,
-        p.foreground,
-    );
-    canvas.text_clipped(
-        connect.x + 66,
-        connect.y + 38,
-        "Access and control a remote device securely.",
-        1,
-        connect.width.saturating_sub(76),
-        0x90_9a_ac,
-    );
-
-    canvas.text(
-        connect.x + 20,
-        connect.y + 70,
-        "Remote Device ID",
-        1,
-        0xd0_d6_e3,
-    );
-    let connect_box_w = connect.width.saturating_sub(40);
-    let _input = layout.remote_id_input();
-    canvas.rounded_panel(
-        connect.x + 20,
-        connect.y + 88,
-        connect_box_w,
-        42,
-        8,
-        0x0b_12_19,
-        if presentation.remote_id_focused {
-            p.accent
-        } else {
-            0x28_38_4a
-        },
-    );
-    let input_text = if presentation.remote_id_input.is_empty() {
-        "Enter device ID (e.g. 734 281 905)"
-    } else {
-        &presentation.remote_id_input
-    };
-    canvas.text_clipped(
-        connect.x + 32,
-        connect.y + 102,
-        input_text,
-        1,
-        connect_box_w.saturating_sub(60),
-        if presentation.remote_id_input.is_empty() {
-            0x72_7d_8e
-        } else {
-            p.foreground
-        },
-    );
-    canvas.h_line(
-        connect.x + connect_box_w - 36,
-        connect.y + 105,
-        5,
-        0x90_9a_ac,
-    );
-    draw_paste_icon(
-        canvas,
-        connect.x + connect_box_w - 18,
-        connect.y + 101,
-        0xcb_d2_df,
-    );
-
-    canvas.text(connect.x + 20, connect.y + 144, "Password", 1, 0xd0_d6_e3);
-    canvas.rounded_panel(
-        connect.x + 20,
-        connect.y + 160,
-        connect_box_w,
-        42,
-        8,
-        0x0b_12_19,
-        if presentation.remote_password_focused {
-            p.accent
-        } else {
-            0x28_38_4a
-        },
-    );
-    if presentation.remote_password_input.is_empty() {
-        canvas.text_clipped(
-            connect.x + 32,
-            connect.y + 174,
-            "Enter session password",
-            1,
-            connect_box_w.saturating_sub(40),
-            0x72_7d_8e,
-        );
-    } else if presentation.remote_password_visible {
-        canvas.text_clipped(
-            connect.x + 32,
-            connect.y + 174,
-            &presentation.remote_password_input,
-            1,
-            connect_box_w.saturating_sub(40),
-            p.foreground,
-        );
-    } else {
-        let dots_count = presentation.remote_password_input.len().min(16);
-        for dot_idx in 0..dots_count {
-            canvas.dot(
-                connect.x + 36 + dot_idx * 14,
-                connect.y + 181,
-                3,
-                0xd0_d6_e3,
-            );
-        }
-    }
-    draw_eye_icon(
-        canvas,
-        connect.x + connect_box_w - 20,
-        connect.y + 175,
-        0xcb_d2_df,
-    );
-
-    // Until the authenticated encrypted password-proof exchange exists,
-    // this V7 CTA must look disabled and its hitbox must remain inert.
-    let _btn_rect = layout.remote_connect_button();
-    canvas.rounded_gradient_panel(
-        connect.x + 20,
-        connect.y + 215,
-        connect_box_w,
-        42,
-        0x23_29_37,
-        0x14_18_24,
-        0x37_42_52,
-    );
-    canvas.h_line(
-        connect.x + connect_box_w / 2 - 68,
-        connect.y + 234,
-        14,
-        p.foreground,
-    );
-    canvas.h_line(
-        connect.x + connect_box_w / 2 - 68,
-        connect.y + 238,
-        14,
-        p.foreground,
-    );
-    canvas.text(
-        connect.x + connect_box_w / 2 - 86,
-        connect.y + 229,
-        "Secure Connect Pending",
-        1,
-        0xa0_ae_c0,
-    );
+    draw_premium_workflows(canvas, presentation, layout, p);
 
     // 5. Seven Capability Action Tiles
-    let feature = layout.features;
     let tiles = [
-        ("Remote Control", "Verification required"),
-        ("File Transfer", "Verified session only"),
-        ("Multi-Monitor", "Session required"),
-        ("Audio & Voice", "Session required"),
-        ("Clipboard Sync", "Session required"),
-        ("Session Record", "Session required"),
-        ("Unattended Access", "Policy required"),
+        ("Remote Control", "Unavailable"),
+        ("File Transfer", "Unavailable"),
+        ("Multi-Monitor", "Unavailable"),
+        ("Audio & Voice", "Unavailable"),
+        ("Clipboard Sync", "Unavailable"),
+        ("Session Record", "Unavailable"),
+        ("Unattended Access", "Unavailable"),
     ];
-    let tile_width = feature.width / tiles.len();
     for (i, (title, subtitle)) in tiles.iter().enumerate() {
-        let rect = crate::layout::DashboardRect {
-            x: feature.x + i * tile_width + 2,
-            y: feature.y,
-            width: tile_width.saturating_sub(4),
-            height: feature.height,
-        };
+        let rect = layout.feature_tile_rect(i);
         // A feature tile is a capability description, not proof of runtime access.
         let is_active = false;
         canvas.rounded_panel(
@@ -2866,31 +3049,52 @@ fn draw_premium_dashboard(
                 0xed_18_3b,
             );
         }
-        let icon_x = rect.x + rect.width / 2 - 7;
-        let icon_y = rect.y + 12;
-        let icon_col = if is_active { 0xff_30_55 } else { 0xa0_ab_bc };
-        match i {
-            0 => draw_monitor_icon(canvas, icon_x, icon_y, 14, 10, icon_col),
-            1 => draw_folder_icon(canvas, icon_x, icon_y, icon_col),
-            2 => draw_dual_monitors_icon(canvas, icon_x, icon_y, icon_col),
-            3 => draw_waveform_icon(canvas, icon_x, icon_y, icon_col),
-            4 => draw_clipboard_icon(canvas, icon_x, icon_y, icon_col),
-            5 => draw_record_icon(canvas, icon_x, icon_y, icon_col),
-            _ => draw_infinity_icon(canvas, icon_x, icon_y, icon_col),
-        }
-        canvas.text(
-            rect.x + 8,
+        let icon_x = rect.x + rect.width / 2 - 22;
+        let icon_y = rect.y + 2;
+        let icon_col = if is_active || i == 0 {
+            0xff_30_55
+        } else {
+            0xa0_ab_bc
+        };
+        draw_enlarged_icon(
+            canvas,
+            icon_x,
+            icon_y,
+            icon_col,
+            match i {
+                0 => PremiumIcon::RemoteControl,
+                1 => PremiumIcon::Files,
+                2 => PremiumIcon::Displays,
+                3 => PremiumIcon::Audio,
+                4 => PremiumIcon::Clipboard,
+                5 => PremiumIcon::Record,
+                _ => PremiumIcon::Infinity,
+            },
+            42,
+            |glyph, gx, gy, color| match i {
+                0 => draw_monitor_icon(glyph, gx, gy, 14, 10, color),
+                1 => draw_folder_icon(glyph, gx, gy, color),
+                2 => draw_dual_monitors_icon(glyph, gx, gy, color),
+                3 => draw_waveform_icon(glyph, gx, gy, color),
+                4 => draw_clipboard_icon(glyph, gx, gy, color),
+                5 => draw_record_icon(glyph, gx, gy, color),
+                _ => draw_infinity_icon(glyph, gx, gy, color),
+            },
+        );
+        canvas.text_centered(
+            rect.x + 4,
             rect.y + 44,
+            rect.width.saturating_sub(8),
             title,
             1,
             if is_active { p.foreground } else { 0xd5_db_e6 },
         );
-        canvas.text_clipped(
-            rect.x + 8,
+        canvas.text_centered(
+            rect.x + 4,
             rect.y + 64,
+            rect.width.saturating_sub(8),
             subtitle,
             1,
-            rect.width.saturating_sub(16),
             0x85_8f_a1,
         );
     }
@@ -2902,17 +3106,16 @@ fn draw_premium_dashboard(
     premium_panel(canvas, sessions, p, false);
 
     // My Devices: matching the owner-locked enterprise visual master
-    draw_monitor_icon(canvas, devices.x + 20, devices.y + 20, 15, 11, p.accent);
-    canvas.text(
-        devices.x + 44,
-        devices.y + 18,
-        "My Devices",
-        1,
-        p.foreground,
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Share,
+        (devices.x + 16, devices.y + 8, 30, 30),
+        p.accent,
     );
+    canvas.text(devices.x + 60, devices.y + 6, "My Devices", 2, p.foreground);
     canvas.text_right(
         devices.x + devices.width.saturating_sub(20),
-        devices.y + 18,
+        devices.y + 10,
         "View All →",
         1,
         0x5d_68_7d,
@@ -2955,17 +3158,22 @@ fn draw_premium_dashboard(
     }
 
     // Recent Sessions: matching the owner-locked enterprise visual master
-    draw_clock_icon(canvas, sessions.x + 20, sessions.y + 19, p.accent);
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Clock,
+        (sessions.x + 16, sessions.y + 7, 30, 30),
+        p.accent,
+    );
     canvas.text(
-        sessions.x + 44,
-        sessions.y + 18,
+        sessions.x + 52,
+        sessions.y + 6,
         "Recent Sessions",
-        1,
+        2,
         p.foreground,
     );
     canvas.text_right(
         sessions.x + sessions.width.saturating_sub(20),
-        sessions.y + 18,
+        sessions.y + 10,
         "View All →",
         1,
         0x5d_68_7d,
@@ -2987,37 +3195,46 @@ fn draw_premium_dashboard(
         premium_panel(canvas, rect, p, false);
     }
 
-    // Enterprise License Card
-    draw_award_icon(canvas, license.x + 18, license.y + 20, 0xf5_a6_23);
-    canvas.text(
-        license.x + 42,
+    // Heading, entitlement badge and subtitle have independent line boxes.
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::License,
+        (license.x + 15, license.y + 14, 30, 34),
+        0xf5_a6_23,
+    );
+    let badge_width = Canvas::text_width("Unverified", 1) + 20;
+    let badge_x = license.x + license.width - 16 - badge_width;
+    canvas.text_clipped(
+        license.x + 58,
         license.y + 18,
         "Enterprise License",
-        1,
+        2,
+        badge_x.saturating_sub(license.x + 66),
         p.foreground,
     );
     canvas.rounded_panel(
-        license.x + license.width.saturating_sub(116),
+        badge_x,
         license.y + 18,
-        100,
+        badge_width,
         22,
         5,
         0x17_1b_29,
         0x3d_45_57,
     );
-    canvas.text(
-        license.x + license.width.saturating_sub(108),
-        license.y + 21,
+    canvas.text_centered(
+        badge_x,
+        license.y + 20,
+        badge_width,
         "Unverified",
         1,
         0xa0_ae_c0,
     );
     canvas.text_clipped(
-        license.x + 42,
-        license.y + 40,
+        license.x + 58,
+        license.y + 47,
         "No verified Licensing Hub entitlement",
         1,
-        license.width.saturating_sub(54),
+        license.width.saturating_sub(70),
         0x8a_96_aa,
     );
     canvas.text(license.x + 18, license.y + 83, "Seats", 1, p.foreground);
@@ -3070,12 +3287,17 @@ fn draw_premium_dashboard(
     );
 
     // System Status Card
-    draw_heartbeat_icon(canvas, health.x + 18, health.y + 20, p.accent);
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Heartbeat,
+        (health.x + 15, health.y + 16, 28, 28),
+        p.accent,
+    );
     canvas.text(
-        health.x + 40,
-        health.y + 18,
+        health.x + 58,
+        health.y + 10,
         "System Status",
-        1,
+        2,
         p.foreground,
     );
     canvas.rounded_panel(
@@ -3101,22 +3323,30 @@ fn draw_premium_dashboard(
         ("NAT Traversal (P2P)", "Not checked", 0x8a_96_aa),
     ];
     for (index, (label, value, val_color)) in status_items.iter().enumerate() {
-        let y = health.y + 57 + index * 31;
-        canvas.dot(health.x + 22, y + 6, 3, *val_color);
+        let y = health.y + 60 + index * 31;
+        let badge_width = 102;
+        let badge_x = health.x + health.width - 14 - badge_width;
+        canvas.dot(health.x + 34, y + 10, 3, *val_color);
         canvas.text_clipped(
-            health.x + 33,
-            y,
+            health.x + 51,
+            y + 1,
             label,
             1,
-            health.width.saturating_sub(136),
+            badge_x.saturating_sub(health.x + 61),
             0xc9_cf_dc,
         );
-        canvas.text_right(health.x + health.width - 14, y, value, 1, *val_color);
+        canvas.rounded_panel(badge_x, y, badge_width, 22, 6, 0x17_1b_29, 0x34_36_47);
+        canvas.text_centered(badge_x, y + 2, badge_width, value, 1, *val_color);
     }
 
     // Quick Actions
-    draw_lightning_icon(canvas, quick.x + 18, quick.y + 18, 0xf7_19_3b);
-    canvas.text(quick.x + 40, quick.y + 16, "Quick Actions", 1, p.foreground);
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Lightning,
+        (quick.x + 14, quick.y + 12, 28, 30),
+        0xf7_19_3b,
+    );
+    canvas.text(quick.x + 58, quick.y + 12, "Quick Actions", 2, p.foreground);
     let quick_actions = [
         "New Session",
         "Wake on LAN",
@@ -3125,37 +3355,57 @@ fn draw_premium_dashboard(
         "Get Logs",
         "Invite User",
     ];
-    let columns = 3;
-    let cell_width = (quick.width - 32) / columns;
     for (i, action) in quick_actions.iter().enumerate() {
-        let col = i % columns;
-        let row = i / columns;
-        let x = quick.x + 16 + col * cell_width;
-        let y = quick.y + 48 + row * 82;
-        let cell_w = cell_width.saturating_sub(8);
-        canvas.rounded_panel(x, y, cell_w, 72, 6, 0x18_1c_2b, 0x2e_38_4e);
+        let rect = layout.quick_action_button(i);
+        let (x, y, cell_w) = (rect.x, rect.y, rect.width);
+        canvas.rounded_panel(x, y, cell_w, rect.height, 10, 0x18_1c_2b, 0x2e_38_4e);
         // Only New Session and Send File have real non-network navigation
         // handlers. Inert power/command/log/invite tiles must look disabled.
         let supported = matches!(i, 0 | 3);
-        let icon_x = x + cell_w / 2 - 7;
-        let icon_y = y + 14;
+        let icon_x = x + cell_w / 2 - 22;
+        let icon_y = y + 6;
         let tint = if supported { 0xf7_19_3b } else { 0x72_7a_89 };
-        match i {
-            0 => draw_monitor_icon(canvas, icon_x, icon_y, 14, 10, tint),
-            1 => draw_power_icon(canvas, icon_x, icon_y, tint),
-            2 => draw_terminal_icon(canvas, icon_x, icon_y, tint),
-            3 => draw_upload_icon(canvas, icon_x, icon_y, tint),
-            4 => draw_document_icon(canvas, icon_x, icon_y, tint),
-            _ => draw_user_plus_icon(canvas, icon_x, icon_y, tint),
-        }
-        canvas.text_clipped(
+        draw_enlarged_icon(
+            canvas,
+            icon_x,
+            icon_y,
+            tint,
+            match i {
+                0 => PremiumIcon::Monitor,
+                1 => PremiumIcon::Power,
+                2 => PremiumIcon::Terminal,
+                3 => PremiumIcon::Upload,
+                4 => PremiumIcon::Document,
+                _ => PremiumIcon::Invite,
+            },
+            40,
+            |glyph, gx, gy, color| match i {
+                0 => draw_monitor_icon(glyph, gx, gy, 14, 10, color),
+                1 => draw_power_icon(glyph, gx, gy, color),
+                2 => draw_terminal_icon(glyph, gx, gy, color),
+                3 => draw_upload_icon(glyph, gx, gy, color),
+                4 => draw_document_icon(glyph, gx, gy, color),
+                _ => draw_user_plus_icon(glyph, gx, gy, color),
+            },
+        );
+        canvas.text_centered(
             x + 4,
-            y + 46,
+            y + 44,
+            cell_w.saturating_sub(8),
             action,
             1,
-            cell_w.saturating_sub(8),
             if supported { p.foreground } else { 0x7f_88_99 },
         );
+        if !supported {
+            canvas.text_centered(
+                x + 4,
+                y + 63,
+                cell_w.saturating_sub(8),
+                "Unavailable",
+                1,
+                0x8a_96_aa,
+            );
+        }
     }
 
     // 8. Bottom Status Bar
@@ -3171,7 +3421,12 @@ fn draw_premium_dashboard(
         1,
         0xd0_d7_e5,
     );
-    draw_lock_icon(canvas, footer.x + 325, footer.y + 16, 0xd0_d7_e5);
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Lock,
+        (footer.x + 322, footer.y + 13, 22, 24),
+        0xd0_d7_e5,
+    );
     canvas.text(
         footer.x + 345,
         footer.y + 17,
@@ -3179,7 +3434,12 @@ fn draw_premium_dashboard(
         1,
         0xd0_d7_e5,
     );
-    draw_shield_icon(canvas, footer.x + 600, footer.y + 16, 0xd0_d7_e5);
+    draw_reference_icon(
+        canvas,
+        PremiumIcon::Shield,
+        (footer.x + 596, footer.y + 13, 24, 24),
+        0xd0_d7_e5,
+    );
     canvas.text(
         footer.x + 620,
         footer.y + 17,
@@ -3187,7 +3447,7 @@ fn draw_premium_dashboard(
         1,
         0xd0_d7_e5,
     );
-    canvas.text(footer.x + 790, footer.y + 17, "Latency: --", 1, 0x8a_96_aa);
+    canvas.text(footer.x + 825, footer.y + 17, "Latency: --", 1, 0x8a_96_aa);
 
     canvas.rounded_panel(
         footer.x + footer.width.saturating_sub(210),
@@ -3252,27 +3512,24 @@ pub fn render_shell(
     // offscreen surface, then aspect-fit it into normal/high-DPI windows.
     // Source text/interactive controls remain native. A letterbox never
     // invents an online device, entitlement or remote authentication.
-    if presentation.primary_view == omnidesk_core::product_shell::PrimaryView::Devices
-        && presentation.nav_tab == omnidesk_core::product_shell::NavTab::Devices
-    {
-        if let Some(fit) = crate::layout::PremiumViewportFit::for_window(width, height) {
-            const ART_W: usize = crate::layout::V7_ART_WIDTH;
-            const ART_H: usize = crate::layout::V7_ART_HEIGHT;
-            let mut source = vec![0_u32; ART_W * ART_H];
-            render_shell(&mut source, ART_W, ART_H, presentation);
-            let background = packed_rgb(presentation.visual.background_rgb);
-            pixels[..width * height].fill(background);
-            for dest_y in 0..fit.height {
-                let source_y = dest_y.saturating_mul(ART_H) / fit.height;
-                let dest_row = (fit.y + dest_y) * width + fit.x;
-                let source_row = source_y * ART_W;
-                for dest_x in 0..fit.width {
-                    let source_x = dest_x.saturating_mul(ART_W) / fit.width;
-                    pixels[dest_row + dest_x] = source[source_row + source_x];
-                }
+
+    if let Some(fit) = crate::layout::PremiumViewportFit::for_window(width, height) {
+        const ART_W: usize = crate::layout::V7_ART_WIDTH;
+        const ART_H: usize = crate::layout::V7_ART_HEIGHT;
+        let mut source = vec![0_u32; ART_W * ART_H];
+        render_shell(&mut source, ART_W, ART_H, presentation);
+        let background = packed_rgb(presentation.visual.background_rgb);
+        pixels[..width * height].fill(background);
+        for dest_y in 0..fit.height {
+            let source_y = dest_y.saturating_mul(ART_H) / fit.height;
+            let dest_row = (fit.y + dest_y) * width + fit.x;
+            let source_row = source_y * ART_W;
+            for dest_x in 0..fit.width {
+                let source_x = dest_x.saturating_mul(ART_W) / fit.width;
+                pixels[dest_row + dest_x] = source[source_row + source_x];
             }
-            return;
         }
+        return;
     }
 
     let palette = palette_for(presentation.visual);
@@ -3292,6 +3549,7 @@ pub fn render_shell(
         // Pixel-perfect static owner chrome over genuine, live-only
         // native controls. Every demonstrative value is masked out.
         draw_approved_v7_static_chrome(&mut canvas, presentation);
+        draw_premium_view_feedback(&mut canvas, presentation, &premium, palette);
         return;
     }
     if let Some(locked) = LockedDashboardLayout::for_window(width, height) {
@@ -3345,10 +3603,94 @@ mod tests {
     }
 
     #[test]
+    fn reference_typography_fits_its_reserved_columns() {
+        let layout = crate::PremiumDashboardLayout::for_window(1672, 941).unwrap();
+        for (rect, heading, description) in [
+            (
+                layout.share,
+                "This Device (Share Access)",
+                "Allow others to securely connect to this device.",
+            ),
+            (
+                layout.connect,
+                "Connect to Remote Device",
+                "Access and control a remote device securely.",
+            ),
+        ] {
+            assert!(Canvas::text_width(heading, 2) <= rect.width - 94);
+            assert!(Canvas::text_width(description, 1) <= rect.width - 94);
+        }
+        let badge = Canvas::text_width("Unverified", 1) + 20;
+        assert!(Canvas::text_width("Enterprise License", 2) + badge + 82 <= layout.license.width);
+        assert!(Canvas::text_width("KMJ-571-752-800", 6) <= layout.local_id_input().width - 74);
+        assert!(Canvas::text_width("Peer authorization required", 1) < 205);
+        for label in [
+            "OmniDesk Service",
+            "Relay Network",
+            "E2E Encryption",
+            "NAT Traversal (P2P)",
+        ] {
+            assert!(Canvas::text_width(label, 1) < layout.health.width - 177);
+        }
+    }
+
+    #[test]
+    fn workflow_headers_have_clear_ink_gap_before_subtitle() {
+        let (width, height) = (1672, 941);
+        let presentation = presentation_for(&ProductShell::new());
+        let layout = crate::PremiumDashboardLayout::for_window(width, height).unwrap();
+        let mut pixels = vec![0_u32; width * height];
+        render_shell(&mut pixels, width, height, &presentation);
+        for card in [layout.share, layout.connect] {
+            for y in card.y + 33..card.y + 36 {
+                for x in card.x + 74..card.x + card.width - 20 {
+                    let value = pixels[y * width + x];
+                    assert!(
+                        (value & 255) < 150 || ((value >> 8) & 255) < 150,
+                        "heading/subtitle collide at {x},{y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn static_chrome_cannot_overwrite_native_availability_or_version() {
+        for (x, y) in [
+            (50, 900),
+            (360, 590),
+            (1200, 615),
+            (1450, 660),
+            (280, 249),
+            (280, 649),
+        ] {
+            assert!(
+                !approved_v7_skin_allow(x, y),
+                "native state overwritten at {x},{y}"
+            );
+        }
+    }
+
+    #[test]
+    fn gradient_panel_preserves_rounded_outside_pixels() {
+        let mut pixels = vec![0x0012_3456; 80 * 60];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: 80,
+            height: 60,
+        };
+        canvas.rounded_gradient_panel(10, 10, 60, 40, 0x0020_2030, 0x0010_1020, 0x0050_5060);
+        assert_eq!(pixels[10 * 80 + 10], 0x0012_3456);
+        assert_eq!(pixels[49 * 80 + 69], 0x0012_3456);
+        assert_ne!(pixels[10 * 80 + 40], 0x0012_3456);
+        assert_ne!(pixels[30 * 80 + 40], 0x0012_3456);
+    }
+
+    #[test]
     fn premium_dashboard_never_fabricates_the_owners_demo_runtime_values() {
         let source = include_str!("render.rs");
         let premium = source
-            .split_once("fn draw_premium_dashboard(")
+            .split_once("fn draw_premium_workflows(")
             .and_then(|(_, remaining)| remaining.split_once("fn draw_locked_dashboard("))
             .map(|(body, _)| body)
             .expect("premium renderer source region");
@@ -3403,7 +3745,7 @@ mod tests {
         }
         assert!(approved_v7_skin_allow(42, 30));
         assert!(approved_v7_skin_allow(932, 127));
-        assert!(approved_v7_skin_allow(55, 803));
+        assert!(!approved_v7_skin_allow(55, 803));
         assert!(!approved_v7_skin_allow(1629, 130));
         assert!(!approved_v7_skin_allow(1629, 390));
         assert!(!approved_v7_skin_allow(1629, 902));
@@ -3411,30 +3753,37 @@ mod tests {
 
     #[test]
     fn scaled_premium_v7_reuses_exact_native_artboard_pixels() {
+        use omnidesk_core::product_shell::NavTab;
         const ART_W: usize = crate::layout::V7_ART_WIDTH;
         const ART_H: usize = crate::layout::V7_ART_HEIGHT;
-        let presentation = presentation_for(&ProductShell::new());
-        let mut original = vec![0_u32; ART_W * ART_H];
-        render_shell(&mut original, ART_W, ART_H, &presentation);
-        let width = 1440;
-        let height = 900;
-        let fit = crate::layout::PremiumViewportFit::for_window(width, height).unwrap();
-        let mut scaled = vec![0_u32; width * height];
-        render_shell(&mut scaled, width, height, &presentation);
-        assert_eq!(
-            scaled[0],
-            packed_rgb(presentation.visual.background_rgb),
-            "letterbox must show only the locked dark background"
-        );
-        for (dest_x, dest_y) in [(42, 50), (420, 220), (1100, 480), (1380, 800)] {
-            let (source_x, source_y) = fit
-                .artboard_point(dest_x, dest_y)
-                .expect("sample inside fitted artboard");
-            assert_eq!(
-                scaled[dest_y * width + dest_x],
-                original[source_y * ART_W + source_x],
-                "source pixel must match the actual native renderer, not new art"
-            );
+        for tab in [
+            NavTab::Devices,
+            NavTab::Settings,
+            NavTab::FileTransfer,
+            NavTab::Security,
+            NavTab::Connections,
+        ] {
+            let mut shell = ProductShell::new();
+            shell.set_nav_tab(tab);
+            let presentation = presentation_for(&shell);
+            let mut original = vec![0_u32; ART_W * ART_H];
+            render_shell(&mut original, ART_W, ART_H, &presentation);
+            for (width, height) in [(1440, 900), (1420, 850), (1280, 800)] {
+                let fit = crate::layout::PremiumViewportFit::for_window(width, height).unwrap();
+                let mut scaled = vec![0_u32; width * height];
+                render_shell(&mut scaled, width, height, &presentation);
+                assert_eq!(scaled[0], packed_rgb(presentation.visual.background_rgb));
+                for y in (fit.y..fit.y + fit.height).step_by(23) {
+                    for x in (fit.x..fit.x + fit.width).step_by(23) {
+                        let (sx, sy) = fit.artboard_point(x, y).unwrap();
+                        assert_eq!(
+                            scaled[y * width + x],
+                            original[sy * ART_W + sx],
+                            "render scaling drift on {tab:?} at {width}x{height}, {x},{y}"
+                        );
+                    }
+                }
+            }
         }
     }
 

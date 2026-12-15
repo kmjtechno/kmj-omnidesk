@@ -484,7 +484,8 @@ impl LicensingManager {
             .as_ref()
             .ok_or(LicensingClientError::Verification(
                 LicenseError::UnknownOrRevokedKey,
-            ))?;
+            ))?
+            .at_time(now);
 
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
             return Err(LicensingClientError::ServerRejected {
@@ -533,7 +534,7 @@ impl LicensingManager {
         };
 
         let entitlement =
-            verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)?;
+            verify_signed_entitlement(&verifier, &payload_bytes, &signature, &context)?;
         let state = entitlement.state;
 
         self.active_lease = Some(CachedLease {
@@ -603,7 +604,8 @@ impl LicensingManager {
             .as_ref()
             .ok_or(LicensingClientError::Verification(
                 LicenseError::UnknownOrRevokedKey,
-            ))?;
+            ))?
+            .at_time(now);
 
         if let Ok(error_resp) = serde_json::from_slice::<LicensingErrorResponse>(response_bytes) {
             return Err(LicensingClientError::ServerRejected {
@@ -647,7 +649,7 @@ impl LicensingManager {
         };
 
         let entitlement =
-            verify_signed_entitlement(verifier, &payload_bytes, &signature, &context)?;
+            verify_signed_entitlement(&verifier, &payload_bytes, &signature, &context)?;
         let state = entitlement.state;
 
         self.active_lease = Some(CachedLease {
@@ -1012,6 +1014,137 @@ mod tests {
         mgr.update_verification_keys(&test_keys_discovery_json(), 1_000_000)
             .expect("valid keys discovery");
         mgr
+    }
+
+    fn manager_with_key_window(not_before: u64, not_after: u64) -> LicensingManager {
+        let mut manager = make_test_manager();
+        let mut discovery: serde_json::Value =
+            serde_json::from_slice(&test_keys_discovery_json()).unwrap();
+        discovery["keys"][0]["not_before"] = not_before.into();
+        discovery["keys"][0]["not_after"] = not_after.into();
+        manager
+            .update_verification_keys(&serde_json::to_vec(&discovery).unwrap(), 1_000_000)
+            .unwrap();
+        manager
+    }
+
+    fn activation_for_key_time_test(manager: &LicensingManager) -> Vec<u8> {
+        let activation_id = "55555555-5555-4555-8555-555555555555";
+        serde_json::to_vec(&ActivationResponse {
+            activation_id: activation_id.to_owned(),
+            signed_entitlement: make_signed_entitlement_token(
+                &test_server_signer(),
+                activation_id,
+                manager.device_fingerprint(),
+                manager.installation_id(),
+                1,
+                1_000_000,
+                1_000_000,
+                1_003_600,
+                1_086_400,
+                vec!["remote.interactive".to_owned()],
+                Some(2),
+            ),
+            lease_expires_at: 1_003_600,
+            server_time: 1_000_000,
+            key_set_version: "keys-v1".to_owned(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn activation_checks_signing_key_at_response_time_not_discovery_time() {
+        for now in [1_000_099, 1_000_100, 1_000_101] {
+            let mut manager = manager_with_key_window(0, 1_000_100);
+            let response = activation_for_key_time_test(&manager);
+            let result = manager.process_activation_response(&response, now);
+            if now < 1_000_100 {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result,
+                    Err(LicensingClientError::Verification(
+                        LicenseError::UnknownOrRevokedKey
+                    ))
+                );
+                assert!(manager.active_lease().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn renewal_checks_expired_signing_key_without_replacing_cached_lease() {
+        let mut manager = manager_with_key_window(0, 1_000_100);
+        let activation = activation_for_key_time_test(&manager);
+        manager
+            .process_activation_response(&activation, 1_000_050)
+            .unwrap();
+        let original = manager.active_lease().unwrap().clone();
+        let renewal = serde_json::to_vec(&RenewLeaseResponse {
+            signed_entitlement: make_signed_entitlement_token(
+                &test_server_signer(),
+                &original.activation_id,
+                manager.device_fingerprint(),
+                manager.installation_id(),
+                2,
+                1_000_090,
+                1_000_090,
+                1_007_200,
+                1_086_400,
+                vec!["remote.interactive".to_owned()],
+                Some(2),
+            ),
+            lease_expires_at: 1_007_200,
+            next_renewal_at: 1_004_500,
+            server_time: 1_000_090,
+        })
+        .unwrap();
+        for now in [1_000_100, 1_000_101] {
+            assert_eq!(
+                manager.process_renewal_response(&renewal, now),
+                Err(LicensingClientError::Verification(
+                    LicenseError::UnknownOrRevokedKey
+                ))
+            );
+            assert_eq!(manager.active_lease(), Some(&original));
+        }
+    }
+
+    #[test]
+    fn activation_accepts_discovered_future_key_only_when_its_window_opens() {
+        let mut manager = manager_with_key_window(1_000_100, 1_100_000);
+        let response = activation_for_key_time_test(&manager);
+        assert_eq!(
+            manager.process_activation_response(&response, 1_000_099),
+            Err(LicensingClientError::Verification(
+                LicenseError::UnknownOrRevokedKey
+            ))
+        );
+        assert!(manager.active_lease().is_none());
+        assert!(
+            manager
+                .process_activation_response(&response, 1_000_100)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn activation_cannot_rewind_the_trusted_discovery_clock_to_revive_a_key() {
+        let mut manager = manager_with_key_window(0, 1_000_100);
+        let mut discovery: serde_json::Value =
+            serde_json::from_slice(&test_keys_discovery_json()).unwrap();
+        discovery["keys"][0]["not_after"] = 1_000_100.into();
+        manager
+            .update_verification_keys(&serde_json::to_vec(&discovery).unwrap(), 1_000_101)
+            .unwrap();
+        let response = activation_for_key_time_test(&manager);
+        assert_eq!(
+            manager.process_activation_response(&response, 1_000_099),
+            Err(LicensingClientError::Verification(
+                LicenseError::UnknownOrRevokedKey
+            ))
+        );
+        assert!(manager.active_lease().is_none());
     }
 
     #[allow(clippy::too_many_arguments)]

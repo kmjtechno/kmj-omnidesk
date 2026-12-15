@@ -1,0 +1,51 @@
+FAIL M13-RC1-R001: raw_results_required: unsafe raw filename
+FAIL M13-RC1-R001: environment_metadata_required -- missing profile
+FAIL M13-RC1-R001: no metrics recorded
+{
+  "release": "kmj-omnidesk-0.0.1-rc",
+  "gates": {
+    "signed_release_artifacts": {
+      "status": "refused",
+      "problems": [
+        "signed_release_artifacts: omnidesk-desktop.exe carries no signature; a signed release must say so per-artifact, not once at the top"
+      ]
+    },
+    "update_metadata_verified": {
+      "status": "green"
+    },
+    "licensing_integration_verified": {
+      "status": "green"
+    },
+    "security_gate_pass": {
+      "status": "green"
+    },
+    "performance_gate_pass": {
+      "status": "refused",
+      "problems": [
+        "performance_gate_pass: matrix refused by M13: 3 problem(s); matrix is not admissible"
+      ]
+    },
+    "support_and_recovery_path_defined": {
+      "status": "requires_signoff",
+      "authority": "support_lead",
+      "rationale": "a runbook exists or it does not; no program can tell",
+      "satisfied_by_tool": false
+    },
+    "legal_and_codec_license_review_complete": {
+      "status": "requires_signoff",
+      "authority": "legal_counsel",
+      "rationale": "a licence question has no automated oracle",
+      "satisfied_by_tool": false
+    }
+  },
+  "admissible": false,
+  "signoffs_pending": [
+    "support_and_recovery_path_defined",
+    "legal_and_codec_license_review_complete"
+  ],
+  "problems": [
+    "signed_release_artifacts: omnidesk-desktop.exe carries no signature; a signed release must say so per-artifact, not once at the top",
+    "performance_gate_pass: matrix refused by M13: 3 problem(s); matrix is not admissible"
+  ],
+  "note": "admissible means every automatic gate is green and no signoff is outstanding. It is a necessary condition for a release, never a sufficient one: this tool cannot decide that a product should ship."
+}

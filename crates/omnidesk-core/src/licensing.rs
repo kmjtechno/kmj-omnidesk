@@ -255,6 +255,19 @@ impl Ed25519SignatureVerifier {
     pub fn key_count(&self) -> usize {
         self.keys.len()
     }
+
+    /// Returns an immutable verifier snapshot for a later validation time.
+    ///
+    /// Key discovery does not freeze a key's validity window. Callers processing
+    /// a new signed response must validate at the current time; an earlier local
+    /// clock must never move verification before the trusted discovery time.
+    #[must_use]
+    pub fn at_time(&self, trusted_time: u64) -> Self {
+        Self {
+            keys: self.keys.clone(),
+            trusted_time: trusted_time.max(self.trusted_time),
+        }
+    }
 }
 
 impl SignatureVerifier for Ed25519SignatureVerifier {
@@ -722,6 +735,20 @@ mod tests {
         };
         let verifier = Ed25519SignatureVerifier::new(vec![active.clone()], 1_000).unwrap();
         assert_eq!(verifier.verify("windowed", payload, &signature), Ok(()));
+        assert_eq!(
+            verifier
+                .at_time(1_100)
+                .verify("windowed", payload, &signature),
+            Err(LicenseError::UnknownOrRevokedKey)
+        );
+        // A later immutable snapshot must not modify the discovery snapshot.
+        assert_eq!(verifier.verify("windowed", payload, &signature), Ok(()));
+        assert_eq!(
+            verifier
+                .at_time(899)
+                .verify("windowed", payload, &signature),
+            Ok(())
+        );
 
         let before_window = Ed25519SignatureVerifier::new(vec![active.clone()], 899).unwrap();
         assert_eq!(
@@ -732,6 +759,12 @@ mod tests {
         let after_window = Ed25519SignatureVerifier::new(vec![active.clone()], 1_100).unwrap();
         assert_eq!(
             after_window.verify("windowed", payload, &signature),
+            Err(LicenseError::UnknownOrRevokedKey)
+        );
+        assert_eq!(
+            after_window
+                .at_time(1_000)
+                .verify("windowed", payload, &signature),
             Err(LicenseError::UnknownOrRevokedKey)
         );
 

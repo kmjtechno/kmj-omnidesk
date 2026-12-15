@@ -8,6 +8,7 @@ use omnidesk_core::product_shell::{
 pub mod accesskit_tree;
 pub mod brand;
 pub mod layout;
+mod premium_icons;
 pub mod render;
 
 pub use layout::{LockedDashboardLayout, PremiumDashboardLayout, ShellLayout};
@@ -32,6 +33,8 @@ pub enum DesktopAction {
     RefreshDiscovery,
     RetryConnect,
     CopyYourId,
+    CopyRemoteId,
+    ShowInformation(&'static str),
     FocusRemoteIdInput,
     ConnectRemoteId,
     CopySessionPassword,
@@ -117,6 +120,7 @@ pub struct PresentationModel {
     pub nav_tab: NavTab,
     pub device_filter: DeviceFilter,
     pub help_open: bool,
+    pub notice: Option<String>,
     pub title: &'static str,
     pub status: &'static str,
     pub details: Vec<String>,
@@ -178,6 +182,7 @@ pub fn presentation_for(shell: &ProductShell) -> PresentationModel {
         nav_tab: shell.nav_tab(),
         device_filter: shell.device_filter(),
         help_open: shell.is_help_open(),
+        notice: shell.last_error().map(str::to_owned),
         title: "KMJ OmniDesk",
         status,
         details,
@@ -413,6 +418,23 @@ pub fn control_rects_for(
     width: usize,
     height: usize,
 ) -> Vec<ControlRect> {
+    if let Some(fit) = layout::PremiumViewportFit::for_window(width, height) {
+        return control_rects_for(presentation, layout::V7_ART_WIDTH, layout::V7_ART_HEIGHT)
+            .into_iter()
+            .map(|rect| {
+                let left = rect.x * fit.width / layout::V7_ART_WIDTH;
+                let top = rect.y * fit.height / layout::V7_ART_HEIGHT;
+                let right = (rect.x + rect.width) * fit.width / layout::V7_ART_WIDTH;
+                let bottom = (rect.y + rect.height) * fit.height / layout::V7_ART_HEIGHT;
+                ControlRect {
+                    x: fit.x + left,
+                    y: fit.y + top,
+                    width: right - left,
+                    height: bottom - top,
+                }
+            })
+            .collect();
+    }
     // The full-screen V7 layout is matched by its exact hit-testing regions.
     // No off-card or invisible action may remain interactive.
     if let Some(premium) = PremiumDashboardLayout::for_window(width, height) {
@@ -506,6 +528,30 @@ const fn locked_dual_role_action(
     None
 }
 
+fn premium_header_action(
+    shell: &ProductShell,
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+) -> Option<DesktopAction> {
+    if shell.primary_view() != PrimaryView::Devices || (width, height) != (1672, 941) {
+        return None;
+    }
+    if PremiumDashboardLayout::header_button(width, 1).contains(x, y) {
+        return Some(DesktopAction::ToggleHelp);
+    }
+    if PremiumDashboardLayout::header_button(width, 2).contains(x, y) {
+        return Some(DesktopAction::OpenSettings);
+    }
+    if PremiumDashboardLayout::header_button(width, 0).contains(x, y) {
+        return Some(DesktopAction::ShowInformation(
+            "Notifications: no verified notification feed is connected.",
+        ));
+    }
+    None
+}
+
 /// Hit-test V7 only against controls which are rendered and enabled.
 #[must_use]
 fn premium_action_at_point(
@@ -537,32 +583,43 @@ fn premium_action_at_point(
             return tab.map(DesktopAction::SelectNav);
         }
     }
-    // A painted help/settings glyph is a real control, not a mockup.
-    // Notification bell remains inert until a verified source exists.
-    if y < premium.header_height && width == 1672 && height == 941 {
-        if (1356..1396).contains(&x) {
+    if let Some(action) = premium_header_action(shell, width, height, x, y) {
+        return Some(action);
+    }
+    if shell.primary_view() == PrimaryView::Devices {
+        if shell.is_help_open() && premium.information_close().contains(x, y) {
             return Some(DesktopAction::ToggleHelp);
         }
-        if (1416..1458).contains(&x) {
-            return Some(DesktopAction::OpenSettings);
+        if premium.license_button().contains(x, y) {
+            return Some(DesktopAction::ShowInformation(
+                "Licensing: no verified Licensing Hub entitlement is available.",
+            ));
+        }
+        // Render and dispatch share the approved quick-action geometry.
+        // Unsupported commands remain inert regardless of painted artwork.
+        if premium.quick_action_button(0).contains(x, y) {
+            return Some(DesktopAction::FocusRemoteIdInput);
+        }
+        if premium.quick_action_button(3).contains(x, y) {
+            return Some(DesktopAction::SelectNav(NavTab::FileTransfer));
+        }
+        if shell.is_help_open() {
+            return None;
         }
     }
     if shell.nav_tab() == NavTab::Devices && shell.primary_view() == PrimaryView::Devices {
-        // Quick-action tiles use the exact same 3-column native rectangles
-        // drawn by the renderer (top=48px, 82px row pitch, 72px height).
-        // Only backed workflows are clickable; all unsupported actions
-        // remain fail-closed and cannot issue network commands.
-        let quick = premium.quick_actions;
-        let stride = (quick.width.saturating_sub(32)) / 3;
-        let left = quick.x + 16;
-        let top = quick.y + 48;
-        if (left..left + stride.saturating_sub(8)).contains(&x) && (top..top + 72).contains(&y) {
-            return Some(DesktopAction::FocusRemoteIdInput);
+        if premium.view_all_button(false).contains(x, y) {
+            return Some(DesktopAction::ShowInformation(
+                "Registered devices: only verified enrolled devices are listed.",
+            ));
         }
-        if (left..left + stride.saturating_sub(8)).contains(&x)
-            && (top + 82..top + 154).contains(&y)
-        {
-            return Some(DesktopAction::SelectNav(NavTab::FileTransfer));
+        if premium.view_all_button(true).contains(x, y) {
+            return Some(DesktopAction::ShowInformation(
+                "Sessions: no verified session history is available.",
+            ));
+        }
+        if premium.remote_id_copy().contains(x, y) {
+            return Some(DesktopAction::CopyRemoteId);
         }
         if !shell.local_device_id().is_empty() && premium.local_id_copy().contains(x, y) {
             return Some(DesktopAction::CopyYourId);
@@ -614,23 +671,23 @@ pub fn action_at_point(
     // attended-access toggle, share the renderer's inverse DPI transform.
     // Never accept input in a letterbox margin or dispatch a click using
     // the wrong physical window geometry.
-    if shell.primary_view() == PrimaryView::Devices && shell.nav_tab() == NavTab::Devices {
-        if let Some(fit) = crate::layout::PremiumViewportFit::for_window(width, height) {
-            let (art_x, art_y) = fit.artboard_point(x, y)?;
-            let premium = PremiumDashboardLayout::for_window(
-                crate::layout::V7_ART_WIDTH,
-                crate::layout::V7_ART_HEIGHT,
-            )?;
-            return premium_action_at_point(
-                shell,
-                crate::layout::V7_ART_WIDTH,
-                crate::layout::V7_ART_HEIGHT,
-                art_x,
-                art_y,
-                &premium,
-            );
-        }
+
+    if let Some(fit) = crate::layout::PremiumViewportFit::for_window(width, height) {
+        let (art_x, art_y) = fit.artboard_point(x, y)?;
+        let premium = PremiumDashboardLayout::for_window(
+            crate::layout::V7_ART_WIDTH,
+            crate::layout::V7_ART_HEIGHT,
+        )?;
+        return premium_action_at_point(
+            shell,
+            crate::layout::V7_ART_WIDTH,
+            crate::layout::V7_ART_HEIGHT,
+            art_x,
+            art_y,
+            &premium,
+        );
     }
+
     if let Some(premium) = PremiumDashboardLayout::for_window(width, height) {
         return premium_action_at_point(shell, width, height, x, y, &premium);
     }
@@ -757,6 +814,11 @@ pub fn action_for_key(view: PrimaryView, key: char) -> Option<DesktopAction> {
 
 pub fn apply_action(shell: &mut ProductShell, action: DesktopAction) {
     match action {
+        DesktopAction::ShowInformation(_)
+        | DesktopAction::CopyRemoteId
+        | DesktopAction::CopyYourId
+        | DesktopAction::CopySessionPassword
+        | DesktopAction::RotateSessionPassword => apply_feedback_action(shell, action),
         DesktopAction::FocusDevices => {
             shell.set_nav_tab(NavTab::Devices);
         }
@@ -784,15 +846,27 @@ pub fn apply_action(shell: &mut ProductShell, action: DesktopAction) {
         DesktopAction::SetQuality(preset) => shell.set_quality_preset(preset),
         DesktopAction::Disconnect => shell.disconnect(),
         DesktopAction::SelectNav(tab) => {
+            shell.set_help_open(false);
+            shell.set_remote_id_focused(false);
+            shell.set_remote_password_focused(false);
             shell.set_nav_tab(tab);
         }
         DesktopAction::SelectFilter(filter) => {
             shell.set_device_filter(filter);
         }
         DesktopAction::ToggleHelp => {
-            shell.toggle_help();
+            if shell.primary_view() == PrimaryView::Devices {
+                shell.toggle_help();
+            } else {
+                shell.set_help_open(false);
+            }
+            shell.set_remote_id_focused(false);
+            shell.set_remote_password_focused(false);
         }
         DesktopAction::OpenSettings => {
+            shell.set_help_open(false);
+            shell.set_remote_id_focused(false);
+            shell.set_remote_password_focused(false);
             shell.set_nav_tab(NavTab::Settings);
         }
         DesktopAction::EnrollDevice => {
@@ -812,16 +886,9 @@ pub fn apply_action(shell: &mut ProductShell, action: DesktopAction) {
         DesktopAction::RetryConnect => {
             let _ = shell.retry_connect();
         }
-        DesktopAction::CopyYourId => {
-            shell.set_remote_id_focused(false);
-            let id = shell.local_device_id().to_owned();
-            if id.is_empty() {
-                shell.set_error("Device identity not initialized yet");
-            } else {
-                shell.set_error(format!("Your ID '{id}' copied to clipboard"));
-            }
-        }
         DesktopAction::FocusRemoteIdInput => {
+            shell.set_help_open(false);
+            shell.set_nav_tab(NavTab::Devices);
             shell.set_remote_password_focused(false);
             shell.set_remote_id_focused(true);
         }
@@ -829,15 +896,6 @@ pub fn apply_action(shell: &mut ProductShell, action: DesktopAction) {
             shell.set_remote_id_focused(false);
             shell.set_remote_password_focused(false);
             let _ = shell.begin_connect_remote_id();
-        }
-        DesktopAction::CopySessionPassword => {
-            // The Windows host handles the explicit user clipboard action.
-            // Never echo a live short-lived password into status/errors/logs.
-            shell.set_error("Session password copied to clipboard");
-        }
-        DesktopAction::RotateSessionPassword => {
-            shell.rotate_host_password();
-            shell.set_error("New session password generated");
         }
         DesktopAction::TogglePasswordVisibility => {
             shell.toggle_host_password_visibility();
@@ -1008,6 +1066,71 @@ pub const fn controls_for(view: PrimaryView) -> &'static [AccessibleControl] {
     }
 }
 
+/// Select a current visible diagnostic peer without granting transport control.
+#[must_use]
+pub(crate) fn prepare_native_peer_selection(
+    shell: &mut ProductShell,
+    action: DesktopAction,
+) -> bool {
+    if shell.primary_view() != PrimaryView::Devices
+        || shell.nav_tab() != NavTab::Devices
+        || !controls_for_shell(shell)
+            .iter()
+            .any(|entry| entry.enabled && entry.action == action)
+    {
+        return false;
+    }
+    match action {
+        DesktopAction::ConnectDevice(index, revision) if revision == shell.device_revision() => {
+            let Some(id) = shell.devices().get(index).map(|device| device.id.clone()) else {
+                return false;
+            };
+            shell.begin_connect(&id).is_ok()
+        }
+        DesktopAction::RetryConnect => shell.retry_connect().is_ok(),
+        _ => false,
+    }
+}
+
+fn apply_feedback_action(shell: &mut ProductShell, action: DesktopAction) {
+    match action {
+        DesktopAction::ShowInformation(message) => {
+            if shell.primary_view() == PrimaryView::Devices {
+                shell.set_remote_id_focused(false);
+                shell.set_remote_password_focused(false);
+                shell.set_error(message);
+                shell.set_help_open(true);
+            }
+        }
+        DesktopAction::CopyRemoteId => {
+            shell.set_error(if shell.remote_id_input().is_empty() {
+                "Enter a remote Device ID before copying"
+            } else {
+                "Remote Device ID copied to clipboard"
+            });
+        }
+        DesktopAction::CopyYourId => {
+            shell.set_remote_id_focused(false);
+            let id = shell.local_device_id().to_owned();
+            if id.is_empty() {
+                shell.set_error("Device identity not initialized yet");
+            } else {
+                shell.set_error(format!("Your ID '{id}' copied to clipboard"));
+            }
+        }
+        DesktopAction::CopySessionPassword => {
+            // The Windows host handles the explicit user clipboard action.
+            // Never echo a live short-lived password into status/errors/logs.
+            shell.set_error("Session password copied to clipboard");
+        }
+        DesktopAction::RotateSessionPassword => {
+            shell.rotate_host_password();
+            shell.set_error("New session password generated");
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,37 +1170,257 @@ mod tests {
         let width = 1672;
         let height = 941;
         let layout = PremiumDashboardLayout::for_window(width, height).unwrap();
-        let quick = layout.quick_actions;
-        let tile_width = (quick.width.saturating_sub(32)) / 3;
-        let left = quick.x + 16;
-        let top = quick.y + 48;
+        let first = layout.quick_action_button(0);
+        let second = layout.quick_action_button(3);
         assert_eq!(
-            action_at_point(&shell, width, height, 1375, 30),
+            action_at_point(&shell, width, height, 1396, 30),
             Some(DesktopAction::ToggleHelp)
         );
         assert_eq!(
-            action_at_point(&shell, width, height, 1432, 30),
+            action_at_point(&shell, width, height, 1458, 30),
             Some(DesktopAction::OpenSettings)
         );
         assert_eq!(
-            action_at_point(&shell, width, height, left + 20, top + 25),
+            action_at_point(&shell, width, height, first.x + 20, first.y + 25),
             Some(DesktopAction::FocusRemoteIdInput)
         );
         assert_eq!(
-            action_at_point(&shell, width, height, left + 20, top + 82 + 25),
+            action_at_point(&shell, width, height, second.x + 20, second.y + 25),
             Some(DesktopAction::SelectNav(NavTab::FileTransfer))
         );
-        for (x, y) in [
-            (left + tile_width + 20, top + 25),
-            (left + 2 * tile_width + 20, top + 25),
-            (left + tile_width + 20, top + 82 + 25),
-            (left + 2 * tile_width + 20, top + 82 + 25),
-        ] {
+        for index in [1, 2, 4, 5] {
+            let rect = layout.quick_action_button(index);
+            let (x, y) = (rect.x + 20, rect.y + 25);
             assert_eq!(
                 action_at_point(&shell, width, height, x, y),
                 None,
                 "unimplemented Wake LAN, CMD, Logs, Invite must not dispatch"
             );
+        }
+    }
+
+    #[test]
+    fn diagnostic_device_click_selects_current_peer_without_granting_control() {
+        let mut shell = ProductShell::new();
+        shell.replace_devices(vec![omnidesk_core::product_shell::DeviceSummary {
+            id: "desk-1".into(),
+            display_name: "Desk 1".into(),
+            status: DeviceStatus::Online,
+        }]);
+        let revision = shell.device_revision();
+        assert!(!prepare_native_peer_selection(
+            &mut shell,
+            DesktopAction::ConnectDevice(0, revision + 1)
+        ));
+        assert_eq!(shell.selected_device(), None);
+        assert!(prepare_native_peer_selection(
+            &mut shell,
+            DesktopAction::ConnectDevice(0, revision)
+        ));
+        assert_eq!(shell.selected_device(), Some("desk-1"));
+        assert_eq!(shell.primary_view(), PrimaryView::PermissionPrompt);
+        assert!(!shell.allow_remote_control());
+    }
+
+    #[test]
+    fn permission_and_disconnect_buttons_are_visibly_painted() {
+        let mut shell = ProductShell::new();
+        shell.replace_devices(vec![omnidesk_core::product_shell::DeviceSummary {
+            id: "desk-1".into(),
+            display_name: "Desk 1".into(),
+            status: DeviceStatus::Online,
+        }]);
+        shell.begin_connect("desk-1").unwrap();
+        for consent_given in [false, true] {
+            if consent_given {
+                shell.decide_permission(PermissionDecision::Allow);
+            }
+            let model = presentation_for(&shell);
+            let mut pixels = vec![0_u32; 1672 * 941];
+            render::render_shell(&mut pixels, 1672, 941, &model);
+            let rectangles = control_rects_for(&model, 1672, 941);
+            for (control, rect) in model.controls.iter().zip(rectangles) {
+                let mut ink = 0;
+                for y in rect.y + 5..rect.y + rect.height - 5 {
+                    for x in rect.x + 8..rect.x + rect.width - 8 {
+                        let value = pixels[y * 1672 + x];
+                        if (value & 255) > 150
+                            && ((value >> 8) & 255) > 150
+                            && ((value >> 16) & 255) > 150
+                        {
+                            ink += 1;
+                        }
+                    }
+                }
+                assert!(ink > 30, "invisible actionable control: {}", control.label);
+            }
+        }
+    }
+
+    #[test]
+    fn information_panels_cannot_block_permission_or_session_controls() {
+        let mut shell = ProductShell::new();
+        shell.replace_devices(vec![omnidesk_core::product_shell::DeviceSummary {
+            id: "desk-1".into(),
+            display_name: "Desk 1".into(),
+            status: DeviceStatus::Online,
+        }]);
+        shell.begin_connect("desk-1").unwrap();
+        let layout = PremiumDashboardLayout::for_window(1672, 941).unwrap();
+        apply_action(
+            &mut shell,
+            DesktopAction::ShowInformation("read-only information"),
+        );
+        assert!(
+            !shell.is_help_open(),
+            "an invisible information panel must not block consent"
+        );
+        apply_action(&mut shell, DesktopAction::ToggleHelp);
+        assert!(!shell.is_help_open());
+        let deny = layout.permission_button(1);
+        assert_eq!(
+            action_at_point(&shell, 1672, 941, deny.x + 10, deny.y + 10),
+            Some(DesktopAction::DenyPermission)
+        );
+        shell.decide_permission(PermissionDecision::Allow);
+        apply_action(
+            &mut shell,
+            DesktopAction::ShowInformation("read-only information"),
+        );
+        assert!(!shell.is_help_open());
+        let disconnect = layout.session_button(3, 4);
+        assert_eq!(
+            action_at_point(&shell, 1672, 941, disconnect.x + 10, disconnect.y + 10),
+            Some(DesktopAction::Disconnect)
+        );
+    }
+
+    #[test]
+    fn premium_visible_buttons_have_feedback_and_information_closes_safely() {
+        let mut shell = ProductShell::new();
+        let layout = PremiumDashboardLayout::for_window(1672, 941).unwrap();
+        let hit = |shell: &ProductShell, rect: layout::DashboardRect| {
+            action_at_point(
+                shell,
+                1672,
+                941,
+                rect.x + rect.width / 2,
+                rect.y + rect.height / 2,
+            )
+        };
+        let mut before = vec![0_u32; 1672 * 941];
+        render::render_shell(&mut before, 1672, 941, &presentation_for(&shell));
+        let info = hit(&shell, layout.license_button()).unwrap();
+        assert!(matches!(info, DesktopAction::ShowInformation(_)));
+        apply_action(&mut shell, info);
+        assert!(shell.is_help_open());
+        let mut after = vec![0_u32; 1672 * 941];
+        render::render_shell(&mut after, 1672, 941, &presentation_for(&shell));
+        assert_ne!(
+            before, after,
+            "painted information button must change the visible view"
+        );
+        assert_eq!(
+            hit(&shell, layout.remote_control_toggle()),
+            None,
+            "information view must not toggle hidden sharing controls"
+        );
+        assert_eq!(
+            hit(&shell, layout.information_close()),
+            Some(DesktopAction::ToggleHelp)
+        );
+        apply_action(&mut shell, DesktopAction::ToggleHelp);
+        apply_action(&mut shell, DesktopAction::OpenSettings);
+        assert_eq!(shell.nav_tab(), NavTab::Settings);
+        assert_eq!(
+            hit(&shell, layout.quick_action_button(0)),
+            Some(DesktopAction::FocusRemoteIdInput)
+        );
+        apply_action(&mut shell, DesktopAction::FocusRemoteIdInput);
+        assert_eq!(shell.nav_tab(), NavTab::Devices);
+        assert!(shell.is_remote_id_focused());
+        for rect in [layout.view_all_button(false), layout.view_all_button(true)] {
+            assert!(matches!(
+                hit(&shell, rect),
+                Some(DesktopAction::ShowInformation(_))
+            ));
+        }
+        assert_eq!(
+            hit(&shell, layout.remote_id_copy()),
+            Some(DesktopAction::CopyRemoteId)
+        );
+    }
+
+    #[test]
+    fn non_dashboard_tabs_use_the_same_fitted_navigation_geometry() {
+        let art = PremiumDashboardLayout::for_window(1672, 941).unwrap();
+        let rect = art.nav_row(0);
+        for tab in [
+            NavTab::Settings,
+            NavTab::FileTransfer,
+            NavTab::Security,
+            NavTab::Connections,
+        ] {
+            let mut shell = ProductShell::new();
+            shell.set_nav_tab(tab);
+            for (width, height) in [(1420, 850), (1440, 900), (1280, 800)] {
+                let fit = crate::layout::PremiumViewportFit::for_window(width, height).unwrap();
+                let x = fit.x + (rect.x + rect.width / 2) * fit.width / 1672;
+                let y = fit.y + (rect.y + rect.height / 2) * fit.height / 941;
+                assert_eq!(
+                    action_at_point(&shell, width, height, x, y),
+                    Some(DesktopAction::SelectNav(NavTab::Devices)),
+                    "navigation drift on {tab:?} at {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reference_workflow_controls_keep_their_hitboxes_after_scaling() {
+        let mut shell = ProductShell::new();
+        shell.set_local_device_id("KMJ-571-752-800");
+        let art = PremiumDashboardLayout::for_window(1672, 941).unwrap();
+        let controls = [
+            (art.local_id_copy(), DesktopAction::CopyYourId),
+            (
+                art.host_password_eye(),
+                DesktopAction::TogglePasswordVisibility,
+            ),
+            (
+                art.host_password_refresh(),
+                DesktopAction::RotateSessionPassword,
+            ),
+            (
+                art.remote_control_toggle(),
+                DesktopAction::ToggleRemoteControl,
+            ),
+            (
+                art.remote_password_eye(),
+                DesktopAction::ToggleRemotePasswordVisibility,
+            ),
+        ];
+        for (width, height) in [(1672, 941), (1440, 900), (1280, 800), (2560, 1440)] {
+            let fit = crate::layout::PremiumViewportFit::for_window(width, height);
+            for (rect, expected) in &controls {
+                for (dx, dy) in [
+                    (3, 3),
+                    (rect.width / 2, rect.height / 2),
+                    (rect.width - 3, rect.height - 3),
+                ] {
+                    let (x, y) = fit.map_or((rect.x + dx, rect.y + dy), |fit| {
+                        (
+                            fit.x + (rect.x + dx) * fit.width / 1672,
+                            fit.y + (rect.y + dy) * fit.height / 941,
+                        )
+                    });
+                    assert_eq!(
+                        action_at_point(&shell, width, height, x, y),
+                        Some(*expected),
+                        "control alignment drift at {width}x{height}, {x},{y}"
+                    );
+                }
+            }
         }
     }
 
