@@ -34,6 +34,7 @@ pub mod pipeline;
 pub mod product_shell;
 pub mod reconnect;
 pub mod relay;
+pub mod relay_pilot_client;
 pub mod renewal_proof;
 pub mod session;
 pub mod stun;
