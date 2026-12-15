@@ -533,6 +533,51 @@ mod tests {
     }
 
     #[test]
+    fn wire_reciprocal_bind_preserves_opaque_bytes() {
+        let (policy, a, b) = fixture();
+        let state = PilotState::default();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        let mut first = TcpStream::connect(address).expect("first");
+        let (server_a, _) = listener.accept().expect("accept");
+        let mut second = TcpStream::connect(address).expect("second");
+        let (server_b, _) = listener.accept().expect("accept");
+        let token = STANDARD.encode([7; 32]);
+        let request_a = serde_json::json!({
+            "type": "bind",
+            "peer_id": "B",
+            "session_token": token,
+        });
+        let request_b = serde_json::json!({
+            "type": "bind",
+            "peer_id": "A",
+            "session_token": token,
+        });
+
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| handle(&server_a, &policy, &state));
+            send_signed_request(&first, &a, "A", &request_a.to_string());
+            worker.join().expect("first server");
+            let worker = scope.spawn(|| handle(&server_b, &policy, &state));
+            send_signed_request(&second, &b, "B", &request_b.to_string());
+            for client in [&first, &second] {
+                let frame = read_signal_frame(client).expect("paired");
+                assert_eq!(
+                    serde_json::from_slice::<SignalResponse>(&frame).expect("JSON"),
+                    SignalResponse::RelayPaired
+                );
+            }
+            first.write_all(b"opaque-test").expect("send");
+            let mut received = [0_u8; 11];
+            second.read_exact(&mut received).expect("receive");
+            assert_eq!(&received, b"opaque-test");
+            first.shutdown(std::net::Shutdown::Both).expect("close");
+            second.shutdown(std::net::Shutdown::Both).expect("close");
+            worker.join().expect("second server");
+        });
+    }
+
+    #[test]
     fn non_loopback_is_rejected_before_policy_read() {
         assert_eq!(
             run_authenticated_pilot("0.0.0.0:21116", std::path::Path::new("not-present"))
