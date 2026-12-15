@@ -54,7 +54,7 @@ impl ManagedRelay {
         let roots: Vec<_> = native
             .certs
             .iter()
-            .map(|cert| Certificate::from_der(cert.as_ref()))
+            .map(|cert| Certificate::from_der(cert.as_ref()).to_owned())
             .collect();
         let agent = ureq::Agent::config_builder()
             .tls_config(
