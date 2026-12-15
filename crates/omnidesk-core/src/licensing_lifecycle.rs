@@ -1087,6 +1087,59 @@ mod tests {
     }
 
     #[test]
+    fn renewal_cannot_lower_trusted_server_clock_or_extend_unsigned_expiry() {
+        let mut manager = make_test_manager();
+        let activation = activation_for_key_time_test(&manager);
+        manager
+            .process_activation_response(&activation, 1_000_000)
+            .unwrap();
+        let original = manager.active_lease().unwrap().clone();
+        let mut renewal = RenewLeaseResponse {
+            signed_entitlement: make_signed_entitlement_token(
+                &test_server_signer(),
+                &original.activation_id,
+                manager.device_fingerprint(),
+                manager.installation_id(),
+                2,
+                1_001_000,
+                1_001_000,
+                1_004_600,
+                1_086_400,
+                vec!["remote.interactive".to_owned()],
+                Some(2),
+            ),
+            lease_expires_at: 1_004_600,
+            next_renewal_at: 1_002_800,
+            server_time: 999_999,
+        };
+        assert!(matches!(
+            manager.process_renewal_response(
+                &serde_json::to_vec(&renewal).unwrap(),
+                1_001_000,
+            ),
+            Err(LicensingClientError::ClockRollback { .. })
+        ));
+        assert_eq!(manager.active_lease(), Some(&original));
+
+        renewal.server_time = 1_001_000;
+        renewal.lease_expires_at += 1;
+        assert_eq!(
+            manager.process_renewal_response(
+                &serde_json::to_vec(&renewal).unwrap(),
+                1_001_000,
+            ),
+            Err(LicensingClientError::InvalidResponseFormat(
+                "lease expiry differs from signed entitlement",
+            ))
+        );
+        assert_eq!(manager.active_lease(), Some(&original));
+        renewal.lease_expires_at -= 1;
+        assert!(manager
+            .process_renewal_response(&serde_json::to_vec(&renewal).unwrap(), 1_001_000)
+            .is_ok());
+    }
+
+    #[test]
     fn activation_checks_signing_key_at_response_time_not_discovery_time() {
         for now in [1_000_099, 1_000_100, 1_000_101] {
             let mut manager = manager_with_key_window(0, 1_000_100);
