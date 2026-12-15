@@ -617,6 +617,123 @@ mod tests {
         });
     }
 
+    fn accept_test_client(listener: &TcpListener) -> TcpStream {
+        let deadline = Instant::now() + SIGNAL_DEADLINE;
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).expect("blocking stream");
+                    return stream;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline, "accept deadline");
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn native_client_interoperates_with_enrolled_relay() {
+        use omnidesk_core::{
+            device_identity::DeviceIdentity,
+            relay_pilot_client::{PilotRequest, PilotResponse, exchange},
+        };
+
+        let a = DeviceIdentity::from_seed(&[41; 32]);
+        let b = DeviceIdentity::from_seed(&[42; 32]);
+        let outsider = DeviceIdentity::from_seed(&[43; 32]);
+        let data = serde_json::json!({
+            "devices": {
+                (a.public_id()): STANDARD.encode(a.public_key_bytes()),
+                (b.public_id()): STANDARD.encode(b.public_key_bytes()),
+            },
+            "pairs": [[a.public_id(), b.public_id()]],
+        });
+        let policy = Policy::parse(data.to_string().as_bytes()).expect("policy");
+        let state = PilotState::default();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let addr = listener.local_addr().expect("address");
+        let token = STANDARD.encode([44; 32]);
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                thread::scope(|workers| {
+                    for _ in 0..5 {
+                        let stream = accept_test_client(&listener);
+                        let policy = &policy;
+                        let state = &state;
+                        workers.spawn(move || handle(&stream, policy, state));
+                    }
+                });
+            });
+
+            let register = PilotRequest::Register {
+                listen_port: 21118,
+                lan_ip: None,
+            };
+            let (reply, stream) = exchange(addr, &a, &register).expect("register");
+            assert!(matches!(reply, PilotResponse::Registered { .. }));
+            assert!(stream.is_none());
+            let lookup = PilotRequest::Lookup {
+                peer_id: a.public_id(),
+            };
+            let (reply, stream) = exchange(addr, &b, &lookup).expect("lookup");
+            assert_eq!(
+                reply,
+                PilotResponse::PeerInfo {
+                    device_id: a.public_id().to_owned(),
+                    public_key_b64: STANDARD.encode(a.public_key_bytes()),
+                    observed_addr: "127.0.0.1:21118".to_owned(),
+                    lan_addr: None,
+                }
+            );
+            assert!(stream.is_none());
+            let (reply, stream) = exchange(addr, &outsider, &lookup).expect("deny");
+            assert!(matches!(reply, PilotResponse::Error { .. }));
+            assert!(stream.is_none());
+
+            let first = scope.spawn(|| {
+                exchange(
+                    addr,
+                    &a,
+                    &PilotRequest::Bind {
+                        peer_id: b.public_id(),
+                        session_token: &token,
+                    },
+                )
+                .expect("first bind")
+            });
+            let (reply, second) = exchange(
+                addr,
+                &b,
+                &PilotRequest::Bind {
+                    peer_id: a.public_id(),
+                    session_token: &token,
+                },
+            )
+            .expect("second bind");
+            assert_eq!(reply, PilotResponse::RelayPaired);
+            let (reply, first) = first.join().expect("first client");
+            assert_eq!(reply, PilotResponse::RelayPaired);
+            let mut first = first.expect("first stream");
+            let mut second = second.expect("second stream");
+            first.write_all(b"pilot").expect("send");
+            let mut received = [0; 5];
+            second.read_exact(&mut received).expect("receive");
+            assert_eq!(&received, b"pilot");
+            second.write_all(b"reply").expect("send back");
+            first.read_exact(&mut received).expect("receive back");
+            assert_eq!(&received, b"reply");
+            drop(first);
+            drop(second);
+            server.join().expect("relay server");
+        });
+    }
+
     #[test]
     fn non_loopback_is_rejected_before_policy_read() {
         assert_eq!(
