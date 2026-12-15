@@ -445,8 +445,8 @@ MUTATIONS: list[tuple[str, str, str, str]] = [
     (
         "audit_principal_handles_are_unique_and_stable",
         "mod.rs",
-        "        let digest = sha2::Digest::finalize(hasher);\n        short_hex(&digest)\n    }\n\n    #[must_use]\n    pub fn byte_len(&self) -> usize {\n        self.0.len()\n    }",
-        "        self.0.clone()\n    }\n\n    #[must_use]\n    pub fn byte_len(&self) -> usize {\n        self.0.len()\n    }",
+        "        let digest = sha2::Digest::finalize(hasher);\n        short_hex(&digest)\n    }\n\n    #[must_use]\n    pub const fn byte_len(&self) -> usize {\n        self.0.len()\n    }",
+        "        self.0.clone()\n    }\n\n    #[must_use]\n    pub const fn byte_len(&self) -> usize {\n        self.0.len()\n    }",
     ),
     (
         "audit_principal_handles_are_unique_and_stable",
