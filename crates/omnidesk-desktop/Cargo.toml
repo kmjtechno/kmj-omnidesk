@@ -12,7 +12,7 @@ rust-version.workspace = true
 omnidesk-core = { path = "../omnidesk-core" }
 omnidesk-win-input = { path = "../omnidesk-win-input" }
 font8x8 = "0.3.1"
-ab_glyph = "0.2.32"
+ab_glyph = "0.2.33"
 accesskit = "0.25.1"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
