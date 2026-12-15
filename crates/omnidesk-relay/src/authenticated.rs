@@ -26,8 +26,11 @@ struct Policy {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 96
-        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    !id.is_empty()
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 fn ordered_pair(a: &str, b: &str) -> (String, String) {
@@ -45,13 +48,16 @@ fn decode_fixed<const N: usize>(value: &str) -> Option<[u8; N]> {
 
 impl Policy {
     fn parse(data: &[u8]) -> std::io::Result<Self> {
-        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid pilot policy");
+        let invalid =
+            || std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid pilot policy");
         if data.len() > MAX_POLICY_BYTES {
             return Err(invalid());
         }
         let file: PolicyFile = serde_json::from_slice(data).map_err(|_| invalid())?;
-        if file.devices.is_empty() || file.devices.len() > MAX_DEVICES
-            || file.pairs.len() > MAX_PAIRS {
+        if file.devices.is_empty()
+            || file.devices.len() > MAX_DEVICES
+            || file.pairs.len() > MAX_PAIRS
+        {
             return Err(invalid());
         }
         let mut devices = HashMap::new();
@@ -66,8 +72,11 @@ impl Policy {
         }
         let mut pairs = HashSet::new();
         for [a, b] in file.pairs {
-            if a == b || !devices.contains_key(&a) || !devices.contains_key(&b)
-                || !pairs.insert(ordered_pair(&a, &b)) {
+            if a == b
+                || !devices.contains_key(&a)
+                || !devices.contains_key(&b)
+                || !pairs.insert(ordered_pair(&a, &b))
+            {
                 return Err(invalid());
             }
         }
@@ -96,9 +105,17 @@ struct Envelope {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
-    Register { listen_port: u16, lan_ip: Option<String> },
-    Lookup { peer_id: String },
-    Bind { peer_id: String, session_token: String },
+    Register {
+        listen_port: u16,
+        lan_ip: Option<String>,
+    },
+    Lookup {
+        peer_id: String,
+    },
+    Bind {
+        peer_id: String,
+        session_token: String,
+    },
 }
 
 // NUL separators are unambiguous: device IDs exclude NUL and the JSON
@@ -118,15 +135,22 @@ fn authenticate(policy: &Policy, nonce: &[u8; 32], envelope: &Envelope) -> Optio
     key.verify_strict(
         &proof_message(nonce, &envelope.device_id, &envelope.request_json),
         &signature,
-    ).ok()?;
+    )
+    .ok()?;
     serde_json::from_str(&envelope.request_json).ok()
 }
 
 type PairToken = (String, String, String);
 
 enum TokenEntry {
-    Waiting { device: String, stream: TcpStream, since: Instant },
-    Used { since: Instant },
+    Waiting {
+        device: String,
+        stream: TcpStream,
+        since: Instant,
+    },
+    Used {
+        since: Instant,
+    },
 }
 
 #[derive(Default)]
@@ -143,9 +167,16 @@ impl PilotState {
         });
     }
 
-    fn bind(&self, device: &str, peer: &str, token: String, stream: TcpStream)
-        -> Result<Option<TcpStream>, TcpStream> {
-        let Ok(mut entries) = self.tokens.lock() else { return Err(stream); };
+    fn bind(
+        &self,
+        device: &str,
+        peer: &str,
+        token: String,
+        stream: TcpStream,
+    ) -> Result<Option<TcpStream>, TcpStream> {
+        let Ok(mut entries) = self.tokens.lock() else {
+            return Err(stream);
+        };
         Self::sweep_tokens(&mut entries);
         let (a, b) = ordered_pair(device, peer);
         let key = (a, b, token);
@@ -153,30 +184,50 @@ impl PilotState {
             if !matches!(entry, TokenEntry::Waiting { device: parked, .. } if parked == peer) {
                 return Err(stream);
             }
-            if let Some(TokenEntry::Waiting { stream: other, .. }) =
-                entries.insert(key, TokenEntry::Used { since: Instant::now() }) {
+            if let Some(TokenEntry::Waiting { stream: other, .. }) = entries.insert(
+                key,
+                TokenEntry::Used {
+                    since: Instant::now(),
+                },
+            ) {
                 return Ok(Some(other));
             }
             return Err(stream);
         }
         if entries.len() >= MAX_TOKEN_HISTORY
-            || entries.values().filter(|entry| matches!(entry, TokenEntry::Waiting { .. })).count()
-                >= MAX_WAITING_RELAYS {
+            || entries
+                .values()
+                .filter(|entry| matches!(entry, TokenEntry::Waiting { .. }))
+                .count()
+                >= MAX_WAITING_RELAYS
+        {
             return Err(stream);
         }
-        entries.insert(key, TokenEntry::Waiting {
-            device: device.to_owned(), stream, since: Instant::now(),
-        });
+        entries.insert(
+            key,
+            TokenEntry::Waiting {
+                device: device.to_owned(),
+                stream,
+                since: Instant::now(),
+            },
+        );
         Ok(None)
     }
 }
 
 fn deny(stream: &TcpStream) {
-    let _ = write_response(stream, &SignalResponse::Error { message: "pilot admission rejected".to_owned() });
+    let _ = write_response(
+        stream,
+        &SignalResponse::Error {
+            message: "pilot admission rejected".to_owned(),
+        },
+    );
 }
 
 fn handle(mut stream: &TcpStream, policy: &Policy, state: &PilotState) {
-    let Ok(peer_addr) = stream.peer_addr() else { return; };
+    let Ok(peer_addr) = stream.peer_addr() else {
+        return;
+    };
     if stream.set_write_timeout(Some(SIGNAL_DEADLINE)).is_err() {
         return;
     }
@@ -187,40 +238,75 @@ fn handle(mut stream: &TcpStream, policy: &Policy, state: &PilotState) {
     let Ok(challenge) = serde_json::to_vec(&Challenge {
         protocol: "kmj.omnidesk.relay.pilot.v1",
         nonce_b64: STANDARD.encode(nonce),
-    }) else { return; };
-    if stream.write_all(&challenge).and_then(|()| stream.write_all(b"\n")).is_err() {
+    }) else {
+        return;
+    };
+    if stream
+        .write_all(&challenge)
+        .and_then(|()| stream.write_all(b"\n"))
+        .is_err()
+    {
         return;
     }
-    let Ok(frame) = read_signal_frame(stream) else { return; };
-    let Ok(envelope) = serde_json::from_slice::<Envelope>(&frame) else { deny(stream); return; };
-    let Some(request) = authenticate(policy, &nonce, &envelope) else { deny(stream); return; };
+    let Ok(frame) = read_signal_frame(stream) else {
+        return;
+    };
+    let Ok(envelope) = serde_json::from_slice::<Envelope>(&frame) else {
+        deny(stream);
+        return;
+    };
+    let Some(request) = authenticate(policy, &nonce, &envelope) else {
+        deny(stream);
+        return;
+    };
     let id = envelope.device_id;
     match request {
-        Request::Register { listen_port, lan_ip } => {
-            let Some(key) = policy.devices.get(&id) else { deny(stream); return; };
+        Request::Register {
+            listen_port,
+            lan_ip,
+        } => {
+            let Some(key) = policy.devices.get(&id) else {
+                deny(stream);
+                return;
+            };
             let observed_ip = peer_addr.ip().to_string();
-            if state.relay.register(id, STANDARD.encode(key.to_bytes()), &observed_ip, listen_port, lan_ip) {
+            if state.relay.register(
+                id,
+                STANDARD.encode(key.to_bytes()),
+                &observed_ip,
+                listen_port,
+                lan_ip,
+            ) {
                 let _ = write_response(stream, &SignalResponse::Registered { observed_ip });
             } else {
                 deny(stream);
             }
         }
         Request::Lookup { peer_id } => {
-            if !policy.permits(&id, &peer_id) { deny(stream); return; }
+            if !policy.permits(&id, &peer_id) {
+                deny(stream);
+                return;
+            }
             let _ = write_response(stream, &state.relay.lookup(&peer_id));
         }
-        Request::Bind { peer_id, session_token } => {
+        Request::Bind {
+            peer_id,
+            session_token,
+        } => {
             // A canonical random 32-byte token is required from the peer
             // negotiation layer. A token alone never authorizes a connection.
             if !policy.permits(&id, &peer_id) || decode_fixed::<32>(&session_token).is_none() {
                 deny(stream);
                 return;
             }
-            let Ok(park) = stream.try_clone() else { return; };
+            let Ok(park) = stream.try_clone() else {
+                return;
+            };
             match state.bind(&id, &peer_id, session_token, park) {
                 Ok(Some(other)) => {
                     if write_response(&other, &SignalResponse::RelayPaired).is_ok()
-                        && write_response(stream, &SignalResponse::RelayPaired).is_ok() {
+                        && write_response(stream, &SignalResponse::RelayPaired).is_ok()
+                    {
                         bridge_streams(&other, stream);
                     }
                 }
@@ -235,29 +321,44 @@ fn handle(mut stream: &TcpStream, policy: &Policy, state: &PilotState) {
 ///
 /// # Errors
 /// Invalid address, non-loopback bind, invalid enrollment policy or I/O failure.
-pub fn run_authenticated_pilot(bind_addr: &str, policy_path: &std::path::Path) -> std::io::Result<()> {
-    let address = bind_addr.parse::<SocketAddr>().map_err(std::io::Error::other)?;
+pub fn run_authenticated_pilot(
+    bind_addr: &str,
+    policy_path: &std::path::Path,
+) -> std::io::Result<()> {
+    let address = bind_addr
+        .parse::<SocketAddr>()
+        .map_err(std::io::Error::other)?;
     if !address.ip().is_loopback() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "public pilot listener denied"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "public pilot listener denied",
+        ));
     }
     let file = std::fs::File::open(policy_path)?;
     let mut data = Vec::new();
-    file.take(u64::try_from(MAX_POLICY_BYTES).unwrap_or(0) + 1).read_to_end(&mut data)?;
+    file.take(u64::try_from(MAX_POLICY_BYTES).unwrap_or(0) + 1)
+        .read_to_end(&mut data)?;
     let policy = Arc::new(Policy::parse(&data)?);
     let listener = TcpListener::bind(address)?;
     let state = Arc::new(PilotState::default());
     let active = Arc::new(AtomicUsize::new(0));
     let weak = Arc::downgrade(&state);
-    thread::Builder::new().spawn(move || loop {
-        thread::sleep(SWEEP_INTERVAL);
-        let Some(state) = weak.upgrade() else { break; };
-        state.relay.sweep_expired();
-        if let Ok(mut tokens) = state.tokens.lock() {
-            PilotState::sweep_tokens(&mut tokens);
+    thread::Builder::new().spawn(move || {
+        loop {
+            thread::sleep(SWEEP_INTERVAL);
+            let Some(state) = weak.upgrade() else {
+                break;
+            };
+            state.relay.sweep_expired();
+            if let Ok(mut tokens) = state.tokens.lock() {
+                PilotState::sweep_tokens(&mut tokens);
+            }
         }
     })?;
     for stream in listener.incoming().flatten() {
-        let Some(permit) = acquire_worker(&active) else { continue; };
+        let Some(permit) = acquire_worker(&active) else {
+            continue;
+        };
         let policy = Arc::clone(&policy);
         let state = Arc::clone(&state);
         let _ = thread::Builder::new().spawn(move || {
@@ -283,7 +384,11 @@ mod tests {
             },
             "pairs": [["A", "B"]],
         });
-        (Policy::parse(data.to_string().as_bytes()).expect("policy"), a, b)
+        (
+            Policy::parse(data.to_string().as_bytes()).expect("policy"),
+            a,
+            b,
+        )
     }
 
     #[test]
@@ -295,12 +400,21 @@ mod tests {
             request_json: r#"{"type":"lookup","peer_id":"B"}"#.to_owned(),
             signature_b64: String::new(),
         };
-        env.signature_b64 = STANDARD.encode(a.sign(&proof_message(&nonce, "A", &env.request_json)).to_bytes());
-        assert!(matches!(authenticate(&policy, &nonce, &env), Some(Request::Lookup { .. })));
+        env.signature_b64 = STANDARD.encode(
+            a.sign(&proof_message(&nonce, "A", &env.request_json))
+                .to_bytes(),
+        );
+        assert!(matches!(
+            authenticate(&policy, &nonce, &env),
+            Some(Request::Lookup { .. })
+        ));
         assert!(authenticate(&policy, &[4; 32], &env).is_none());
         env.request_json = r#"{"type":"register","listen_port":21118,"lan_ip":null}"#.to_owned();
         assert!(authenticate(&policy, &nonce, &env).is_none());
-        env.signature_b64 = STANDARD.encode(b.sign(&proof_message(&nonce, "A", &env.request_json)).to_bytes());
+        env.signature_b64 = STANDARD.encode(
+            b.sign(&proof_message(&nonce, "A", &env.request_json))
+                .to_bytes(),
+        );
         assert!(authenticate(&policy, &nonce, &env).is_none());
         assert!(policy.permits("A", "B"));
         assert!(!policy.permits("A", "A"));
@@ -315,15 +429,29 @@ mod tests {
         let _client = TcpStream::connect(addr).expect("connect");
         let (server, _) = listener.accept().expect("accept");
         let token = STANDARD.encode([7; 32]);
-        assert!(matches!(state.bind("A", "B", token.clone(), server.try_clone().expect("clone")), Ok(None)));
-        assert!(state.bind("A", "B", token.clone(), server.try_clone().expect("clone")).is_err());
-        assert!(matches!(state.bind("B", "A", token.clone(), server.try_clone().expect("clone")), Ok(Some(_))));
+        assert!(matches!(
+            state.bind("A", "B", token.clone(), server.try_clone().expect("clone")),
+            Ok(None)
+        ));
+        assert!(
+            state
+                .bind("A", "B", token.clone(), server.try_clone().expect("clone"))
+                .is_err()
+        );
+        assert!(matches!(
+            state.bind("B", "A", token.clone(), server.try_clone().expect("clone")),
+            Ok(Some(_))
+        ));
         assert!(state.bind("A", "B", token, server).is_err());
     }
 
     #[test]
     fn non_loopback_is_rejected_before_policy_read() {
-        assert_eq!(run_authenticated_pilot("0.0.0.0:21116", std::path::Path::new("not-present"))
-            .expect_err("must deny").kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            run_authenticated_pilot("0.0.0.0:21116", std::path::Path::new("not-present"))
+                .expect_err("must deny")
+                .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 }
