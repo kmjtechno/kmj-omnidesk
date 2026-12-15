@@ -3,8 +3,8 @@
 //! A public listener additionally requires server-authenticated TLS, reviewed
 //! client integration, enrollment lifecycle and independent WAN qualification.
 use super::{
-    MAX_WAITING_RELAYS, RELAY_WAIT_TTL, RelayState, SIGNAL_DEADLINE, SWEEP_INTERVAL, SignalResponse,
-    acquire_worker, bridge_streams, read_signal_frame, write_response,
+    MAX_WAITING_RELAYS, RELAY_WAIT_TTL, RelayState, SIGNAL_DEADLINE, SWEEP_INTERVAL,
+    SignalResponse, acquire_worker, bridge_streams, read_signal_frame, write_response,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -439,9 +439,7 @@ mod tests {
         let (_, a, b) = fixture();
         let key_a = STANDARD.encode(a.verifying_key().to_bytes());
         let key_b = STANDARD.encode(b.verifying_key().to_bytes());
-        let duplicate = format!(
-            r#"{{"devices":{{"A":"{key_a}","A":"{key_b}"}},"pairs":[]}}"#
-        );
+        let duplicate = format!(r#"{{"devices":{{"A":"{key_a}","A":"{key_b}"}},"pairs":[]}}"#);
         assert!(Policy::parse(duplicate.as_bytes()).is_err());
     }
 
