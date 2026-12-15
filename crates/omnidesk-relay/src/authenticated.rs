@@ -637,7 +637,9 @@ mod tests {
         let policy = Policy::parse(data.to_string().as_bytes()).expect("policy");
         let state = PilotState::default();
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let addr = listener.local_addr().expect("address");
         let token = STANDARD.encode([44; 32]);
         thread::scope(|scope| {
