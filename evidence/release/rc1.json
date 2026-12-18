@@ -12,8 +12,8 @@
     {
       "name": "omnidesk-desktop.exe",
       "path": "artifacts/release-candidate/kmj-omnidesk-0.0.1-rc-windows-x86_64/omnidesk-desktop.exe",
-      "sha256": "d86b75ca6e7ffc76ad98cb70c87d537aa9abc52d9a06c9fd2dfa661635a22488",
-      "size_bytes": 4620800,
+      "sha256": "1ca94dd9a6e6cc0faf32cb2627ae77436ce90ca027436b71c8fd857bfbc85adf",
+      "size_bytes": 4652544,
       "signature_declared": false
     }
   ],
